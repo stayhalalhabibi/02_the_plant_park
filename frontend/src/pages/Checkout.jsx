@@ -45,10 +45,12 @@ function loadRazorpayScript() {
     script.src = RAZORPAY_SCRIPT;
     script.async = true;
     script.onload = () => resolve(Boolean(window.Razorpay));
+
     script.onerror = () => {
       script.remove();
       resolve(false);
     };
+
     document.body.appendChild(script);
   });
 }
@@ -177,12 +179,13 @@ function Checkout() {
           String(orderId),
         );
       } catch {
-        // Checkout can continue even if browser storage is unavailable.
+        // Checkout can continue if browser storage is unavailable.
       }
     }
 
     setPendingOrderId(orderId);
   }
+
   const clearPendingOrderId = useCallback(() => {
     if (pendingOrderStorageKey) {
       try {
@@ -195,7 +198,7 @@ function Checkout() {
     setPendingOrderId(null);
   }, [pendingOrderStorageKey]);
 
-
+  // Load cart and pricing information.
   useEffect(() => {
     let cancelled = false;
 
@@ -216,7 +219,6 @@ function Checkout() {
 
         setCartItems(items);
 
-        // Load pricing preview when there is no pending order.
         if (!pendingOrderId) {
           try {
             const pricingResponse = await getCartPricing(token);
@@ -227,7 +229,7 @@ function Checkout() {
           } catch (pricingError) {
             console.error(
               "Unable to load pricing preview:",
-              pricingError
+              pricingError,
             );
           }
         }
@@ -249,7 +251,7 @@ function Checkout() {
     };
   }, [token, pendingOrderId]);
 
-  // Recover the saved order details after a page refresh.
+  // Recover saved order details after a page refresh.
   useEffect(() => {
     let cancelled = false;
 
@@ -281,6 +283,7 @@ function Checkout() {
           navigate(`/order-success/${pendingOrderId}`);
           return;
         }
+
         setError(
           "This order is no longer pending. Please check your order status.",
         );
@@ -317,7 +320,6 @@ function Checkout() {
     let orderId = pendingOrderId;
 
     // An existing order already has its saved shipping address.
-    // Require an address only when creating a new order.
     if (!orderId && address.trim().length < 10) {
       setError("Please enter a complete shipping address.");
       return;
@@ -339,6 +341,7 @@ function Checkout() {
             navigate(`/order-success/${orderId}`);
             return;
           }
+
           setError(
             "This order is no longer pending. Please check your order status before creating another order.",
           );
@@ -423,6 +426,7 @@ function Checkout() {
         description: `Order #${orderId}`,
         currency: "INR",
 
+        // Successful payment callback.
         handler: async (paymentResponse) => {
           try {
             setError("");
@@ -454,12 +458,12 @@ function Checkout() {
             ) {
               setMessage("");
               setError(
-"Payment was received, but the order needs manual inventory review. Please contact support and do not pay again."
+                "Payment was received, but the order needs manual inventory review. Please contact support and do not pay again.",
               );
               return;
             }
 
-            // Read the final status from the backend.
+            // Confirm final status from the backend.
             const latestResponse = await getOrder(
               orderId,
               token,
@@ -500,6 +504,7 @@ function Checkout() {
             setPaymentOpen(false);
           }
         },
+
         modal: {
           ondismiss: () => {
             setPaymentOpen(false);
@@ -509,19 +514,50 @@ function Checkout() {
             );
           },
         },
+
         theme: {
           color: "#2e7d32",
         },
       });
 
-      checkout.on("payment.failed", (paymentResponse) => {
-        setPaymentOpen(false);
-        setMessage("");
-        setError(
-          paymentResponse?.error?.description ||
-            "Payment failed. You can retry payment for the same order.",
-        );
-      });
+      // Check backend order status before displaying a payment failure.
+      checkout.on(
+        "payment.failed",
+        async (paymentResponse) => {
+          setMessage("Checking your order status...");
+
+          try {
+            const latestResponse = await getOrder(
+              orderId,
+              token,
+            );
+
+            const latestOrder = getStoredOrder(latestResponse);
+
+            if (isConfirmedPaidOrder(latestOrder)) {
+              clearPendingOrderId();
+              setMessage("");
+              setPaymentOpen(false);
+              navigate(`/order-success/${orderId}`);
+              return;
+            }
+
+            setMessage("");
+            setError(
+              paymentResponse?.error?.description ||
+                "Payment failed. You can retry payment for the same order.",
+            );
+          } catch {
+            setMessage("");
+            setError(
+              "Payment status could not be confirmed. Check your order before attempting payment again.",
+            );
+          } finally {
+            setPaymentOpen(false);
+          }
+        },
+      );
+
       setPaymentOpen(true);
       checkout.open();
     } catch (err) {
@@ -707,6 +743,7 @@ function Checkout() {
                 required={!pendingOrderId}
               />
             </div>
+
             <button
               type="submit"
               className="cart-button"

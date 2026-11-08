@@ -1458,3 +1458,228 @@ input {
     padding: 22px;
   }
 }
+/* ACTIVE CATEGORY NAVIGATION */
+.category-item.active-category-item {
+  transform: none;
+}
+
+.category-item.active-category-item .category-circle {
+  border: 2px solid #087653;
+  background: #e4f0e5;
+  box-shadow: 0 5px 15px rgba(8, 118, 83, 0.12);
+  transform: none;
+}
+
+.category-item.active-category-item .category-circle span {
+  transform: none;
+}
+
+.category-item.active-category-item p {
+  color: #087653;
+  font-weight: 800;
+  transform: none;
+}
+
+.category-item p,
+.category-circle,
+.category-circle span {
+  transition: all 0.2s ease;
+}
+/* CATEGORY PAGE HERO SPACING */
+.category-page-hero-spacer {
+  width: calc(100% - 64px);
+  max-width: 1500px;
+  min-height: 460px;
+  margin: 30px auto 0;
+}
+
+@media (max-width: 700px) {
+  .category-page-hero-spacer {
+    width: calc(100% - 24px);
+    min-height: 500px;
+    margin-top: 12px;
+  }
+}
+/* CATEGORY BANNER SLIDESHOW */
+
+.category-banner-slideshow {
+  width: calc(100% - 64px);
+  max-width: 1500px;
+  min-height: 460px;
+  margin: 0 auto 35px;
+  position: relative;
+  display: flex;
+  align-items: center;
+  overflow: hidden;
+  border-radius: 20px;
+  background: #f4eedc;
+}
+
+.category-banner-image {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.category-banner-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  background: linear-gradient(
+    90deg,
+    #f4eedc 0%,
+    #f4eedc 35%,
+    rgba(244, 238, 220, 0.82) 52%,
+    rgba(244, 238, 220, 0.15) 78%,
+    rgba(244, 238, 220, 0) 100%
+  );
+}
+
+.category-banner-content {
+  position: relative;
+  z-index: 2;
+  width: 55%;
+  padding: 65px 7%;
+}
+
+.category-banner-content p {
+  margin: 0 0 14px;
+  color: #087653;
+  font-size: 14px;
+  font-weight: 800;
+  letter-spacing: 2px;
+}
+
+.category-banner-content h2 {
+  margin: 0;
+  color: #173b2c;
+  font-size: clamp(28px, 4vw, 48px);
+  line-height: 1.2;
+}
+
+.category-banner-dots {
+  position: absolute;
+  z-index: 3;
+  bottom: 22px;
+  left: 50%;
+  display: flex;
+  gap: 10px;
+  transform: translateX(-50%);
+}
+
+.category-banner-dots button {
+  width: 10px;
+  height: 10px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: rgba(23, 59, 44, 0.35);
+  cursor: pointer;
+}
+
+.category-banner-dots button.active {
+  background: #087653;
+  transform: scale(1.25);
+}
+
+@media (max-width: 700px) {
+  .category-banner-slideshow {
+    width: calc(100% - 24px);
+    min-height: 500px;
+    margin-bottom: 25px;
+  }
+
+  .category-banner-overlay {
+    background: rgba(244, 238, 220, 0.78);
+  }
+
+  .category-banner-content {
+    width: 100%;
+    padding: 35px 8%;
+  }
+}
+/* WATERING PRODUCT INFO */
+
+.home-plant-price-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 5px;
+}
+
+.home-plant-price-row .home-plant-price {
+  margin-bottom: 0;
+}
+
+.watering-info-button {
+  padding: 6px 16px;
+  border: 1px solid #087653;
+  border-radius: 20px;
+  background: #ffffff;
+  color: #087653;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.watering-info-button:hover {
+  background: #087653;
+  color: #ffffff;
+}
+
+.watering-info-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(0, 0, 0, 0.55);
+}
+
+.watering-info-modal {
+  position: relative;
+  width: 100%;
+  max-width: 520px;
+  max-height: 85vh;
+  overflow-y: auto;
+  padding: 30px;
+  border-radius: 16px;
+  background: #ffffff;
+  box-shadow: 0 12px 35px rgba(0, 0, 0, 0.2);
+}
+
+.watering-info-modal h2 {
+  margin: 0 35px 24px 0;
+  color: #087653;
+  font-family: Georgia, "Times New Roman", serif;
+}
+
+.watering-info-modal h3 {
+  margin: 18px 0 6px;
+  color: #173b2c;
+  font-size: 16px;
+}
+
+.watering-info-modal p {
+  margin: 0;
+  color: #58645c;
+  font-size: 14px;
+  line-height: 1.6;
+}
+
+.watering-info-close {
+  position: absolute;
+  top: 12px;
+  right: 15px;
+  border: none;
+  background: transparent;
+  color: #173b2c;
+  font-size: 28px;
+  cursor: pointer;
+}

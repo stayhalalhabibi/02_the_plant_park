@@ -15,7 +15,14 @@ import Contact from "./pages/Contact";
 import AdminLogin from "./pages/AdminLogin";
 import AdminDashboard from "./pages/AdminDashboard";
 import AdminAcceptInvitation from "./pages/AdminAcceptInvitation";
-
+import Pots from "./pages/Pots";
+import Soil from "./pages/Soil";
+import Fertilisers from "./pages/Fertilisers";
+import Seeds from "./pages/Seeds";
+import GardenTools from "./pages/GardenTools";
+import Watering from "./pages/Watering";
+import PestControl from "./pages/PestControl";
+import GardeningDecor from "./pages/GardeningDecor";
 
 import "./App.css";
 
@@ -163,6 +170,78 @@ const [searchQuery, setSearchQuery] = useState(
   path="/plants"
   element={
     <Plants
+      onCartUpdate={refreshCartCount}
+      searchQuery={searchQuery}
+    />
+  }
+/>
+<Route
+  path="/pots"
+  element={
+    <Pots
+      onCartUpdate={refreshCartCount}
+      searchQuery={searchQuery}
+    />
+  }
+/>
+<Route
+  path="/soil"
+  element={
+    <Soil
+      onCartUpdate={refreshCartCount}
+      searchQuery={searchQuery}
+    />
+  }
+/>
+<Route
+  path="/fertilisers"
+  element={
+    <Fertilisers
+      onCartUpdate={refreshCartCount}
+      searchQuery={searchQuery}
+    />
+  }
+/>
+<Route
+  path="/seeds"
+  element={
+    <Seeds
+      onCartUpdate={refreshCartCount}
+      searchQuery={searchQuery}
+    />
+  }
+/>
+<Route
+  path="/garden-tools"
+  element={
+    <GardenTools
+      onCartUpdate={refreshCartCount}
+      searchQuery={searchQuery}
+    />
+  }
+/>
+<Route
+  path="/watering"
+  element={
+    <Watering
+      onCartUpdate={refreshCartCount}
+      searchQuery={searchQuery}
+    />
+  }
+/>
+<Route
+  path="/pest-control"
+  element={
+    <PestControl
+      onCartUpdate={refreshCartCount}
+      searchQuery={searchQuery}
+    />
+  }
+/>
+<Route
+  path="/gardening-decor"
+  element={
+    <GardeningDecor
       onCartUpdate={refreshCartCount}
       searchQuery={searchQuery}
     />
