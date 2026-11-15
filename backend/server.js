@@ -1,15 +1,12 @@
+
 const express = require("express");
 const cors = require("cors");
 const helmet = require("helmet");
 
 require("dotenv").config();
 
+// Required environment validation
 const requiredEnvVars = [
-    "DB_HOST",
-    "DB_PORT",
-    "DB_NAME",
-    "DB_USER",
-    "DB_PASSWORD",
     "JWT_SECRET",
     "RAZORPAY_KEY_ID",
     "RAZORPAY_KEY_SECRET"
@@ -19,6 +16,22 @@ const missingEnvVars = requiredEnvVars.filter(
     (name) => !process.env[name]?.trim()
 );
 
+const hasDatabaseUrl = Boolean(process.env.DATABASE_URL?.trim());
+
+const hasSeparateDatabaseConfig = [
+    "DB_HOST",
+    "DB_PORT",
+    "DB_NAME",
+    "DB_USER",
+    "DB_PASSWORD"
+].every((name) => Boolean(process.env[name]?.trim()));
+
+if (!hasDatabaseUrl && !hasSeparateDatabaseConfig) {
+    missingEnvVars.push(
+        "DATABASE_URL or all five DB_HOST/DB_PORT/DB_NAME/DB_USER/DB_PASSWORD variables"
+    );
+}
+
 if (missingEnvVars.length > 0) {
     console.error(
         `Missing required environment variables: ${missingEnvVars.join(", ")}`
@@ -27,7 +40,6 @@ if (missingEnvVars.length > 0) {
 }
 
 const pool = require("./config/db");
-
 
 const plantRoutes = require("./routes/plantRoutes");
 const categoryRoutes = require("./routes/categoryRoutes");
@@ -42,29 +54,28 @@ const paymentRoutes = require("./routes/paymentRoutes");
 const adminCustomerRoutes = require("./routes/adminCustomerRoutes");
 
 const app = express();
+
 app.use(helmet());
 app.disable("x-powered-by");
+
 const PORT = process.env.PORT || 5000;
 
 // Middleware
-
 const allowedOrigins = (
-  process.env.FRONTEND_URL ||
-  "http://localhost:5173,http://localhost:5174,https://02-the-plant-park.vercel.app"
+    process.env.FRONTEND_URL ||
+    "http://localhost:5173,http://localhost:5174,https://02-the-plant-park.vercel.app"
 )
-  .split(",")
+    .split(",")
     .map((origin) => origin.trim())
     .filter(Boolean);
 
 app.use(
     cors({
         origin: allowedOrigins,
-    }),
+    })
 );
 
-
 app.use(express.json({ limit: "100kb" }));
-
 
 // API Routes
 app.use("/api/plants", plantRoutes);
