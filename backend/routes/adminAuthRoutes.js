@@ -64,19 +64,22 @@ function hashOtp(otp) {
 
 // Create an eight-hour admin JWT.
 function createAdminToken(admin) {
-  if (!process.env.JWT_SECRET) {
-    throw new Error("JWT_SECRET is not configured.");
+  const secret = process.env.ADMIN_JWT_SECRET;
+
+  if (!secret) {
+    throw new Error("ADMIN_JWT_SECRET is not configured.");
   }
 
   return jwt.sign(
     {
       type: "admin",
       adminId: String(admin.id),
-      tokenVersion: admin.token_version,
+      tokenVersion: admin.token_version
     },
-    process.env.JWT_SECRET,
+    secret,
     {
-      expiresIn: ADMIN_TOKEN_EXPIRY,
+      algorithm: "HS256",
+      expiresIn: ADMIN_TOKEN_EXPIRY
     }
   );
 }
@@ -97,7 +100,7 @@ async function sendAdminOtp(email, otp) {
       <h1>${otp}</h1>
       <p>This code expires in ${OTP_EXPIRY_MINUTES} minutes.</p>
       <p>If you did not request this code, please ignore this email.</p>
-    `,
+    `
   });
 }
 

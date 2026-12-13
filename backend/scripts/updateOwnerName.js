@@ -1,43 +1,51 @@
 
-const path = require("path");
+const {
+  loadLocalOwnerEnvironment,
+  verifyLocalDatabase,
+} = require("../utils/ownerSafety");
 
-require("dotenv").config({
-  path: path.resolve(__dirname, "../.env.owner"),
-});
-
-require("dotenv").config({
-  path: path.resolve(__dirname, "../.env"),
-});
+// Validate local database configuration.
+loadLocalOwnerEnvironment();
 
 const pool = require("../config/db");
 
 const OWNER_LOCK_ID = 20261105;
-const NEW_OWNER_NAME = String(process.env.NEW_OWNER_NAME || "").trim();
+
 async function updateOwnerName() {
   let client;
-  if (!NEW_OWNER_NAME || NEW_OWNER_NAME.length > 100) {
-  throw new Error(
-    "Set NEW_OWNER_NAME with a valid name (1–100 characters)."
-  );
-}
-  let lockAcquired = false;
+  let transactionStarted = false;
 
   try {
+    // Validate the new owner name.
+    const newOwnerName = String(
+      process.env.NEW_OWNER_NAME || ""
+    ).trim();
+
+    if (!newOwnerName || newOwnerName.length > 100) {
+      throw new Error(
+        "Set NEW_OWNER_NAME with a valid name (1-100 characters)."
+      );
+    }
+
+    // Establish a database connection.
     client = await pool.connect();
 
-    // Prevent conflicts with the Owner creation script.
+    // Verify actual database identity.
+    await verifyLocalDatabase(client);
+
+    // Start transaction.
+    await client.query("BEGIN");
+    transactionStarted = true;
+
+    // Acquire transaction-level advisory lock.
     await client.query(
-      "SELECT pg_advisory_lock($1)",
+      "SELECT pg_advisory_xact_lock($1)",
       [OWNER_LOCK_ID]
     );
 
-    lockAcquired = true;
-
-    await client.query("BEGIN");
-
-    // Find and lock the existing Owner account.
+    // Find and lock the existing Owner.
     const ownerResult = await client.query(
-      `SELECT id, name, email, role
+      `SELECT id, name, role
        FROM admins
        WHERE role = 'owner'
        FOR UPDATE`
@@ -47,36 +55,47 @@ async function updateOwnerName() {
       throw new Error("No Owner account found.");
     }
 
-    if (ownerResult.rows.length > 1) {
+    if (ownerResult.rows.length !== 1) {
       throw new Error(
-        "Multiple Owner accounts found. Name update cancelled."
+        "Multiple Owner accounts detected. Update cancelled."
       );
     }
 
-    const ownerId = ownerResult.rows[0].id;
+    const owner = ownerResult.rows[0];
 
-    // Update only the Owner's name.
+    // Avoid unnecessary updates.
+    if (owner.name === newOwnerName) {
+      await client.query("COMMIT");
+      transactionStarted = false;
+
+      console.log("Owner name is already up to date.");
+      return;
+    }
+
+    // Update only the Owner name and timestamp.
     const result = await client.query(
       `UPDATE admins
-       SET name = $1
+       SET name = $1,
+           updated_at = NOW()
        WHERE id = $2
          AND role = 'owner'
-       RETURNING id, name, email, role`,
-      [NEW_OWNER_NAME, ownerId]
+       RETURNING id, name, role, updated_at`,
+      [newOwnerName, owner.id]
     );
 
     if (result.rows.length !== 1) {
-      throw new Error(
-        "Owner name update could not be completed."
-      );
+      throw new Error("Owner name update failed.");
     }
 
+    // Save the changes.
     await client.query("COMMIT");
+    transactionStarted = false;
 
     console.log("Owner name updated successfully:");
-    console.log(result.rows[0]);
+    console.table(result.rows);
+
   } catch (error) {
-    if (client) {
+    if (client && transactionStarted) {
       try {
         await client.query("ROLLBACK");
       } catch (rollbackError) {
@@ -93,22 +112,9 @@ async function updateOwnerName() {
     );
 
     process.exitCode = 1;
+
   } finally {
     if (client) {
-      if (lockAcquired) {
-        try {
-          await client.query(
-            "SELECT pg_advisory_unlock($1)",
-            [OWNER_LOCK_ID]
-          );
-        } catch (unlockError) {
-          console.error(
-            "Advisory lock release failed:",
-            unlockError.message
-          );
-        }
-      }
-
       client.release();
     }
 

@@ -1,51 +1,217 @@
+
 const express = require("express");
 const pool = require("../config/db");
+
 const adminAuthMiddleware = require("../middleware/adminAuthMiddleware");
 const requireAdminPermission = require("../middleware/adminPermissionMiddleware");
 const writeAdminAuditLog = require("../utils/adminAuditLog");
 
+const {
+    isValidIntId,
+    isValidPrice,
+    isValidText,
+    isPlainObject,
+    parsePagination,
+    parseSearch
+} = require("../utils/inputValidation");
+
 const router = express.Router();
 
-// All plant-management endpoints require authentication
-// and the manage_plants permission.
+// ========================================
+// AUTHENTICATION AND AUTHORIZATION
+// ========================================
+
 router.use(
     adminAuthMiddleware,
     requireAdminPermission("manage_plants")
 );
 
-// Validate plant IDs.
+// ========================================
+// VALIDATION FUNCTIONS
+// ========================================
+
+// Validate PostgreSQL INTEGER plant IDs.
 function isValidId(id) {
-    return (
-        /^\d+$/.test(id) &&
-        Number.isSafeInteger(Number(id)) &&
-        Number(id) > 0
-    );
+    return isValidIntId(id);
 }
+
+// Validate optional plant image URLs.
+function isValidPlantImage(value) {
+    if (
+        value === undefined ||
+        value === null ||
+        value === ""
+    ) {
+        return true;
+    }
+
+    if (typeof value !== "string") {
+        return false;
+    }
+
+    const image = value.trim();
+
+    if (
+        image.length > 255 ||
+        /[\u0000-\u001f\u007f\\]/.test(value)
+    ) {
+        return false;
+    }
+
+    if (image === "") {
+        return true;
+    }
+
+    // Support existing root-relative image paths.
+    if (image.startsWith("/")) {
+        return (
+            !image.startsWith("//") &&
+            /^\/[a-zA-Z0-9_./-]+$/.test(image) &&
+            !image.split("/").some(
+                segment => segment === "." || segment === ".."
+            )
+        );
+    }
+
+    // Support absolute HTTP and HTTPS URLs.
+    if (!/^https?:\/\//i.test(image)) {
+        return false;
+    }
+
+    try {
+        const url = new URL(image);
+
+        return (
+            ["http:", "https:"].includes(url.protocol) &&
+            Boolean(url.hostname) &&
+            !url.username &&
+            !url.password
+        );
+    } catch {
+        return false;
+    }
+}
+
+// Validate plant creation and update data.
+function validatePlantInput(body) {
+    if (!isPlainObject(body)) {
+        return "Invalid plant request body.";
+    }
+
+    const allowedFields = new Set([
+        "name",
+        "description",
+        "price",
+        "image_url",
+        "category_id"
+    ]);
+
+    // Reject unsupported fields, including stock
+    // and is_active.
+    for (const key of Object.keys(body)) {
+        if (!allowedFields.has(key)) {
+            return "Unsupported plant field.";
+        }
+    }
+
+    const {
+        name,
+        description,
+        price,
+        image_url,
+        category_id
+    } = body;
+
+    // Validate plant name.
+    if (!isValidText(name, 150)) {
+        return "Plant name is required and must not exceed 150 characters.";
+    }
+
+    // Validate optional description.
+    if (
+        description !== undefined &&
+        description !== null
+    ) {
+        if (
+            typeof description !== "string" ||
+            description.includes("\u0000")
+        ) {
+            return "Invalid plant description.";
+        }
+
+        if (description.length > 5000) {
+            return "Plant description must not exceed 5000 characters.";
+        }
+    }
+
+    // Validate price and decimal precision.
+    if (
+        !isValidPrice(price) ||
+        Number(price) > 10000000
+    ) {
+        return "Plant price must be greater than zero, within the allowed limit and have at most two decimal places.";
+    }
+
+    // Validate optional image URL.
+    if (!isValidPlantImage(image_url)) {
+        return "Invalid plant image URL.";
+    }
+
+    // Validate optional category ID.
+    if (
+        category_id !== undefined &&
+        category_id !== null &&
+        category_id !== "" &&
+        !isValidIntId(category_id)
+    ) {
+        return "Invalid category ID.";
+    }
+
+    return null;
+}
+
+// ========================================
+// 1. GET ALL PLANTS
 // GET /api/admin/plants
-// List plants with search, status filter and pagination.
+// ========================================
+
 router.get("/", async (req, res) => {
     try {
-        const page = Math.max(
-            1,
-            Number.parseInt(req.query.page, 10) || 1
-        );
+        // Validate pagination.
+        const pagination = parsePagination(req.query);
 
-        const requestedLimit =
-            Number.parseInt(req.query.limit, 10) || 20;
-
-        const limit = Math.min(100, Math.max(1, requestedLimit));
-        const offset = (page - 1) * limit;
-
-        const search = String(req.query.search || "")
-            .trim()
-            .slice(0, 100);
-
-        const status = String(req.query.status || "all");
-
-        if (!["all", "active", "archived"].includes(status)) {
+        if (!pagination) {
             return res.status(400).json({
                 success: false,
-                message: "Invalid plant status filter.",
+                message: "Invalid pagination parameters."
+            });
+        }
+
+        const { page, limit, offset } = pagination;
+
+        // Validate search.
+        const search = parseSearch(req.query.search);
+
+        if (search === null) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid search parameter."
+            });
+        }
+
+        // Validate status filter.
+        const status =
+            req.query.status === undefined
+                ? "all"
+                : req.query.status;
+
+        if (
+            typeof status !== "string" ||
+            !["all", "active", "archived"].includes(status)
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid plant status filter."
             });
         }
 
@@ -108,20 +274,28 @@ router.get("/", async (req, res) => {
                 page,
                 limit,
                 total,
-                totalPages: Math.ceil(total / limit),
-            },
+                totalPages: Math.ceil(total / limit)
+            }
         });
+
     } catch (error) {
-        console.error("Admin plant list error:", error);
+        console.error(
+            "Admin plant list error:",
+            error.code || error.name
+        );
 
         return res.status(500).json({
             success: false,
-            message: "Unable to fetch plants.",
+            message: "Unable to fetch plants."
         });
     }
 });
+
+// ========================================
+// 2. GET SINGLE PLANT
 // GET /api/admin/plants/:id
-// Fetch one plant for viewing or editing.
+// ========================================
+
 router.get("/:id", async (req, res) => {
     try {
         const { id } = req.params;
@@ -129,7 +303,7 @@ router.get("/:id", async (req, res) => {
         if (!isValidId(id)) {
             return res.status(400).json({
                 success: false,
-                message: "Invalid plant ID.",
+                message: "Invalid plant ID."
             });
         }
 
@@ -155,103 +329,33 @@ router.get("/:id", async (req, res) => {
         if (result.rows.length === 0) {
             return res.status(404).json({
                 success: false,
-                message: "Plant not found.",
+                message: "Plant not found."
             });
         }
 
         return res.status(200).json({
             success: true,
-            plant: result.rows[0],
+            plant: result.rows[0]
         });
+
     } catch (error) {
-        console.error("Admin plant details error:", error);
+        console.error(
+            "Admin plant details error:",
+            error.code || error.name
+        );
 
         return res.status(500).json({
             success: false,
-            message: "Unable to fetch plant details.",
+            message: "Unable to fetch plant details."
         });
     }
 });
-// Validate plant creation and update data.
-function validatePlantInput(body) {
-    const {
-        name,
-        description,
-        price,
-        image_url,
-        category_id,
-    } = body;
 
-    if (
-        typeof name !== "string" ||
-        !name.trim() ||
-        name.trim().length > 150
-    ) {
-        return "Plant name is required and must not exceed 150 characters.";
-    }
-
-    if (
-        description !== undefined &&
-        description !== null &&
-        typeof description !== "string"
-    ) {
-        return "Invalid plant description.";
-    }
-
-    if (
-        description &&
-        description.length > 5000
-    ) {
-        return "Plant description must not exceed 5000 characters.";
-    }
-
-    const numericPrice = Number(price);
-
-    if (
-        price === undefined ||
-        price === null ||
-        price === "" ||
-        !Number.isFinite(numericPrice) ||
-        numericPrice <= 0 ||
-        numericPrice > 10000000
-    ) {
-        return "Plant price must be greater than zero and within the allowed limit.";
-    }
-
-    if (
-        image_url !== undefined &&
-        image_url !== null &&
-        image_url !== ""
-    ) {
-        if (typeof image_url !== "string") {
-            return "Invalid plant image URL.";
-        }
-
-        try {
-            const parsedUrl = new URL(image_url);
-
-            if (!["http:", "https:"].includes(parsedUrl.protocol)) {
-                return "Plant image URL must use HTTP or HTTPS.";
-            }
-        } catch {
-            return "Invalid plant image URL.";
-        }
-    }
-
-    if (
-        category_id !== undefined &&
-        category_id !== null &&
-        category_id !== ""
-    ) {
-        if (!isValidId(String(category_id))) {
-            return "Invalid category ID.";
-        }
-    }
-
-    return null;
-}
+// ========================================
+// 3. CREATE PLANT
 // POST /api/admin/plants
-// Create a new plant.
+// ========================================
+
 router.post("/", async (req, res) => {
     try {
         const validationError = validatePlantInput(req.body);
@@ -259,7 +363,7 @@ router.post("/", async (req, res) => {
         if (validationError) {
             return res.status(400).json({
                 success: false,
-                message: validationError,
+                message: validationError
             });
         }
 
@@ -268,17 +372,19 @@ router.post("/", async (req, res) => {
             description = null,
             price,
             image_url = null,
-            category_id = null,
+            category_id = null
         } = req.body;
 
         const numericPrice = Number(price);
-        const numericCategoryId =
-    category_id === undefined ||
-    category_id === null ||
-    category_id === ""
-        ? null
-        : Number(category_id);
 
+        const numericCategoryId =
+            category_id === undefined ||
+            category_id === null ||
+            category_id === ""
+                ? null
+                : Number(category_id);
+
+        // Verify category exists.
         if (numericCategoryId !== null) {
             const categoryResult = await pool.query(
                 "SELECT id FROM categories WHERE id = $1",
@@ -288,11 +394,12 @@ router.post("/", async (req, res) => {
             if (categoryResult.rows.length === 0) {
                 return res.status(400).json({
                     success: false,
-                    message: "Selected category does not exist.",
+                    message: "Selected category does not exist."
                 });
             }
         }
 
+        // New plants always start with zero stock.
         const result = await pool.query(
             `INSERT INTO plants (
                 name,
@@ -319,56 +426,67 @@ router.post("/", async (req, res) => {
                 description?.trim() || null,
                 numericPrice,
                 image_url?.trim() || null,
-                numericCategoryId,
+                numericCategoryId
             ]
         );
 
         const newPlant = result.rows[0];
 
+        // Record administrative activity.
         await writeAdminAuditLog({
             actorAdminId: req.admin.id,
             action: "plant_created",
             details: {
                 plantId: newPlant.id,
-                plantName: newPlant.name,
+                plantName: newPlant.name
             },
             ipAddress: req.ip,
-            userAgent: req.get("user-agent"),
+            userAgent: req.get("user-agent")
         });
 
         return res.status(201).json({
             success: true,
             message: "Plant created successfully.",
-            plant: newPlant,
+            plant: newPlant
         });
+
     } catch (error) {
-        console.error("Admin plant creation error:", error);
+        console.error(
+            "Admin plant creation error:",
+            error.code || error.name
+        );
 
         return res.status(500).json({
             success: false,
-            message: "Unable to create plant.",
+            message: "Unable to create plant."
         });
     }
 });
+
+// ========================================
+// 4. UPDATE PLANT
 // PUT /api/admin/plants/:id
-// Update plant details without changing inventory or archive status.
+// ========================================
+
 router.put("/:id", async (req, res) => {
     try {
         const { id } = req.params;
 
+        // Validate plant ID.
         if (!isValidId(id)) {
             return res.status(400).json({
                 success: false,
-                message: "Invalid plant ID.",
+                message: "Invalid plant ID."
             });
         }
 
+        // Validate request body before plant queries.
         const validationError = validatePlantInput(req.body);
 
         if (validationError) {
             return res.status(400).json({
                 success: false,
-                message: validationError,
+                message: validationError
             });
         }
 
@@ -377,7 +495,7 @@ router.put("/:id", async (req, res) => {
             description = null,
             price,
             image_url = null,
-            category_id,
+            category_id
         } = req.body;
 
         const numericCategoryId =
@@ -387,6 +505,7 @@ router.put("/:id", async (req, res) => {
                 ? null
                 : Number(category_id);
 
+        // Verify plant exists.
         const existingPlant = await pool.query(
             "SELECT id FROM plants WHERE id = $1",
             [Number(id)]
@@ -395,10 +514,11 @@ router.put("/:id", async (req, res) => {
         if (existingPlant.rows.length === 0) {
             return res.status(404).json({
                 success: false,
-                message: "Plant not found.",
+                message: "Plant not found."
             });
         }
 
+        // Verify category exists.
         if (numericCategoryId !== null) {
             const categoryResult = await pool.query(
                 "SELECT id FROM categories WHERE id = $1",
@@ -408,11 +528,13 @@ router.put("/:id", async (req, res) => {
             if (categoryResult.rows.length === 0) {
                 return res.status(400).json({
                     success: false,
-                    message: "Selected category does not exist.",
+                    message: "Selected category does not exist."
                 });
             }
         }
 
+        // Stock and archive status cannot be modified
+        // through this endpoint.
         const result = await pool.query(
             `UPDATE plants
              SET
@@ -437,9 +559,16 @@ router.put("/:id", async (req, res) => {
                 Number(price),
                 image_url?.trim() || null,
                 numericCategoryId,
-                Number(id),
+                Number(id)
             ]
         );
+
+        if (result.rows.length === 0) {
+            return res.status(404).json({
+                success: false,
+                message: "Plant not found."
+            });
+        }
 
         const updatedPlant = result.rows[0];
 
@@ -448,28 +577,36 @@ router.put("/:id", async (req, res) => {
             action: "plant_updated",
             details: {
                 plantId: updatedPlant.id,
-                plantName: updatedPlant.name,
+                plantName: updatedPlant.name
             },
             ipAddress: req.ip,
-            userAgent: req.get("user-agent"),
+            userAgent: req.get("user-agent")
         });
 
         return res.status(200).json({
             success: true,
             message: "Plant updated successfully.",
-            plant: updatedPlant,
+            plant: updatedPlant
         });
+
     } catch (error) {
-        console.error("Admin plant update error:", error);
+        console.error(
+            "Admin plant update error:",
+            error.code || error.name
+        );
 
         return res.status(500).json({
             success: false,
-            message: "Unable to update plant.",
+            message: "Unable to update plant."
         });
     }
 });
+
+// ========================================
+// 5. ARCHIVE PLANT
 // PATCH /api/admin/plants/:id/archive
-// Archive a plant without deleting its historical records.
+// ========================================
+
 router.patch("/:id/archive", async (req, res) => {
     try {
         const { id } = req.params;
@@ -477,10 +614,11 @@ router.patch("/:id/archive", async (req, res) => {
         if (!isValidId(id)) {
             return res.status(400).json({
                 success: false,
-                message: "Invalid plant ID.",
+                message: "Invalid plant ID."
             });
         }
 
+        // Soft archive without deleting order history.
         const result = await pool.query(
             `UPDATE plants
              SET is_active = FALSE
@@ -498,13 +636,13 @@ router.patch("/:id/archive", async (req, res) => {
             if (existingPlant.rows.length === 0) {
                 return res.status(404).json({
                     success: false,
-                    message: "Plant not found.",
+                    message: "Plant not found."
                 });
             }
 
             return res.status(409).json({
                 success: false,
-                message: "Plant is already archived.",
+                message: "Plant is already archived."
             });
         }
 
@@ -515,28 +653,36 @@ router.patch("/:id/archive", async (req, res) => {
             action: "plant_archived",
             details: {
                 plantId: archivedPlant.id,
-                plantName: archivedPlant.name,
+                plantName: archivedPlant.name
             },
             ipAddress: req.ip,
-            userAgent: req.get("user-agent"),
+            userAgent: req.get("user-agent")
         });
 
         return res.status(200).json({
             success: true,
             message: "Plant archived successfully.",
-            plant: archivedPlant,
+            plant: archivedPlant
         });
+
     } catch (error) {
-        console.error("Admin plant archive error:", error);
+        console.error(
+            "Admin plant archive error:",
+            error.code || error.name
+        );
 
         return res.status(500).json({
             success: false,
-            message: "Unable to archive plant.",
+            message: "Unable to archive plant."
         });
     }
 });
+
+// ========================================
+// 6. RESTORE PLANT
 // PATCH /api/admin/plants/:id/restore
-// Restore an archived plant without changing its inventory.
+// ========================================
+
 router.patch("/:id/restore", async (req, res) => {
     try {
         const { id } = req.params;
@@ -544,10 +690,11 @@ router.patch("/:id/restore", async (req, res) => {
         if (!isValidId(id)) {
             return res.status(400).json({
                 success: false,
-                message: "Invalid plant ID.",
+                message: "Invalid plant ID."
             });
         }
 
+        // Restore without modifying inventory.
         const result = await pool.query(
             `UPDATE plants
              SET is_active = TRUE
@@ -565,13 +712,13 @@ router.patch("/:id/restore", async (req, res) => {
             if (existingPlant.rows.length === 0) {
                 return res.status(404).json({
                     success: false,
-                    message: "Plant not found.",
+                    message: "Plant not found."
                 });
             }
 
             return res.status(409).json({
                 success: false,
-                message: "Plant is already active.",
+                message: "Plant is already active."
             });
         }
 
@@ -582,25 +729,33 @@ router.patch("/:id/restore", async (req, res) => {
             action: "plant_restored",
             details: {
                 plantId: restoredPlant.id,
-                plantName: restoredPlant.name,
+                plantName: restoredPlant.name
             },
             ipAddress: req.ip,
-            userAgent: req.get("user-agent"),
+            userAgent: req.get("user-agent")
         });
 
         return res.status(200).json({
             success: true,
             message: "Plant restored successfully.",
-            plant: restoredPlant,
+            plant: restoredPlant
         });
+
     } catch (error) {
-        console.error("Admin plant restore error:", error);
+        console.error(
+            "Admin plant restore error:",
+            error.code || error.name
+        );
 
         return res.status(500).json({
             success: false,
-            message: "Unable to restore plant.",
+            message: "Unable to restore plant."
         });
     }
 });
+
+// ========================================
+// EXPORT ROUTER
+// ========================================
 
 module.exports = router;

@@ -97,11 +97,13 @@ const hashOtp = (otp) =>
 const createToken = (user) =>
     jwt.sign(
         {
+            type: "customer",
             id: user.id,
             email: user.email
         },
         process.env.JWT_SECRET,
         {
+            algorithm: "HS256",
             expiresIn: "7d"
         }
     );

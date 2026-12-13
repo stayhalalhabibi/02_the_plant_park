@@ -227,15 +227,16 @@ test(
 
             // Create authenticated customer token.
             const token = jwt.sign(
-                {
-                    id: 7,
-                    email: "customer@example.com"
-                },
-                process.env.JWT_SECRET,
-                {
-                    expiresIn: "5m"
-                }
-            );
+    {
+        type: "customer",
+        id: 7,
+        email: "customer@example.com"
+    },
+    process.env.JWT_SECRET,
+    {
+        expiresIn: "5m"
+    }
+);
 
             // Send payment-order request.
             const response = await fetch(
@@ -358,7 +359,7 @@ test(
 
             const token = jwt.sign(
                 {
-                    id: 7,
+                    type: "customer", id: 7,
                     email: "customer@example.com"
                 },
                 process.env.JWT_SECRET,
@@ -463,7 +464,7 @@ test(
 
             const token = jwt.sign(
                 {
-                    id: 7,
+                    type: "customer", id: 7,
                     email: "customer@example.com"
                 },
                 process.env.JWT_SECRET,
@@ -571,7 +572,7 @@ test(
 
             const token = jwt.sign(
                 {
-                    id: 7,
+                    type: "customer", id: 7,
                     email: "customer@example.com"
                 },
                 process.env.JWT_SECRET,
@@ -705,7 +706,7 @@ test(
 
             const token = jwt.sign(
                 {
-                    id: 7,
+                    type: "customer", id: 7,
                     email: "customer@example.com"
                 },
                 process.env.JWT_SECRET,
@@ -848,7 +849,7 @@ test(
 
             const token = jwt.sign(
                 {
-                    id: 7,
+                    type: "customer", id: 7,
                     email: "customer@example.com"
                 },
                 process.env.JWT_SECRET,
@@ -979,7 +980,7 @@ test(
 
             const token = jwt.sign(
                 {
-                    id: 7,
+                    type: "customer", id: 7,
                     email: "customer@example.com"
                 },
                 process.env.JWT_SECRET,
@@ -1127,7 +1128,7 @@ test(
 
             const token = jwt.sign(
                 {
-                    id: 7,
+                    type: "customer", id: 7,
                     email: "customer@example.com"
                 },
                 process.env.JWT_SECRET,
@@ -1284,7 +1285,7 @@ test(
 
             const token = jwt.sign(
                 {
-                    id: 7,
+                    type: "customer", id: 7,
                     email: "customer@example.com"
                 },
                 process.env.JWT_SECRET,
@@ -1427,7 +1428,7 @@ test(
 
             const token = jwt.sign(
                 {
-                    id: 7,
+                    type: "customer", id: 7,
                     email: "customer@example.com"
                 },
                 process.env.JWT_SECRET,
@@ -1577,7 +1578,7 @@ test(
 
             const token = jwt.sign(
                 {
-                    id: 7,
+                    type: "customer", id: 7,
                     email: "customer@example.com"
                 },
                 process.env.JWT_SECRET,
@@ -1758,7 +1759,7 @@ test(
 
             const token = jwt.sign(
                 {
-                    id: 7,
+                    type: "customer", id: 7,
                     email: "customer@example.com"
                 },
                 process.env.JWT_SECRET,
@@ -1945,7 +1946,7 @@ test(
 
             const token = jwt.sign(
                 {
-                    id: 7,
+                    type: "customer", id: 7,
                     email: "customer@example.com"
                 },
                 process.env.JWT_SECRET,
@@ -2116,7 +2117,7 @@ test(
 
             const token = jwt.sign(
                 {
-                    id: 7,
+                    type: "customer", id: 7,
                     email: "customer@example.com"
                 },
                 process.env.JWT_SECRET,
@@ -2287,7 +2288,7 @@ test(
 
             const token = jwt.sign(
                 {
-                    id: 7,
+                    type: "customer", id: 7,
                     email: "customer@example.com"
                 },
                 process.env.JWT_SECRET,
@@ -2465,7 +2466,7 @@ test(
 
             const token = jwt.sign(
                 {
-                    id: 7,
+                    type: "customer", id: 7,
                     email: "customer@example.com"
                 },
                 process.env.JWT_SECRET,
@@ -2656,7 +2657,7 @@ test(
 
             const token = jwt.sign(
                 {
-                    id: 7,
+                    type: "customer", id: 7,
                     email: "customer@example.com"
                 },
                 process.env.JWT_SECRET,
@@ -2829,7 +2830,7 @@ test(
             server = result.server;
 
             const token = jwt.sign(
-                { id: 7, email: "customer@example.com" },
+                { type: "customer", id: 7, email: "customer@example.com" },
                 process.env.JWT_SECRET,
                 { expiresIn: "5m" }
             );
@@ -2986,7 +2987,7 @@ test(
             server = result.server;
 
             const token = jwt.sign(
-                { id: 7, email: "customer@example.com" },
+                { type: "customer", id: 7, email: "customer@example.com" },
                 process.env.JWT_SECRET,
                 { expiresIn: "5m" }
             );
@@ -3175,7 +3176,7 @@ test(
             server = result.server;
 
             const token = jwt.sign(
-                { id: 7, email: "customer@example.com" },
+                { type: "customer", id: 7, email: "customer@example.com" },
                 process.env.JWT_SECRET,
                 { expiresIn: "5m" }
             );
@@ -3328,7 +3329,7 @@ test(
 
             const token = jwt.sign(
                 {
-                    id: 7,
+                    type: "customer", id: 7,
                     email: "customer@example.com"
                 },
                 process.env.JWT_SECRET,
