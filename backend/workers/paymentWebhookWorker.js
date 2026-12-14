@@ -127,6 +127,10 @@ function createSummary() {
 
         quarantined: 0,
 
+        recoveredCompletions: 0,
+
+        recoveredDuringFinalization: 0,
+
         errors: 0
 
     };
@@ -362,6 +366,12 @@ function createPaymentWebhookWorker({
 
                     summary.processed += 1;
 
+                    if (result.outcome === "retry_required") {
+
+                        summary.recoveredDuringFinalization += 1;
+
+                    }
+
                     break;
 
 
@@ -434,6 +444,9 @@ function createPaymentWebhookWorker({
 
             summary.quarantined =
                 exhausted.quarantined;
+
+            summary.recoveredCompletions =
+                exhausted.completed ?? 0;
 
 
             // Process events sequentially.

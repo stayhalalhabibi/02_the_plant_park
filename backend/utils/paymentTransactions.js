@@ -30,6 +30,18 @@ const {
     lockOrder
 } = require("./orderLifecycle");
 
+const {
+    validateFinancialFence,
+    lockFinancialFence,
+    assertFinancialFenceIdentity,
+    assertFinancialFenceActive
+} = require("./paymentFinancialFence");
+
+const {
+    findFulfillmentMarker,
+    evaluateFinancialReplay
+} = require("./paymentReplayState");
+
 
 // ==================================================
 // 1. VALIDATE INTERNAL VERIFICATION CONTEXT
@@ -642,7 +654,8 @@ async function updateAttemptEvidence(
 async function recordPaymentObservation(
     pool,
     verificationContext,
-    observation
+    observation,
+    financialFence = undefined
 ) {
 
     if (
@@ -668,9 +681,27 @@ async function recordPaymentObservation(
             observation
         );
 
+    // Customer verification does not require
+    // a webhook processing claim.
+    //
+    // Webhook and recovery callers must provide a trusted
+    // internal claim reference.
+
+    const fence =
+        validateFinancialFence(financialFence);
+
     return runTransaction(
         pool,
         async client => {
+
+            // Fenced financial operations must acquire
+            // the processing claim lock before financial locks.
+
+            const lockedFence =
+                await lockFinancialFence(
+                    client,
+                    fence
+                );
 
             // Lock order first, then attempt.
             // Never call Razorpay inside this transaction.
@@ -687,6 +718,21 @@ async function recordPaymentObservation(
                     context.orderId,
                     context.attemptId
                 );
+
+            assertFinancialFenceIdentity({
+
+                fence: lockedFence,
+
+                expected: context,
+
+                order,
+
+                attempt,
+
+                payment
+
+            });
+
 
             const expectedAmount =
                 assertVerificationAttempt(
@@ -729,17 +775,49 @@ async function recordPaymentObservation(
                 );
             }
 
-            const completedReplay = Boolean(
+            // Load the immutable fulfillment marker
+            // while holding the customer order lock.
 
-                existing &&
-                existing.processing_status ===
-                    "completed" &&
-                attempt.state === "completed" &&
-                order.inventory_deducted === true &&
-                order.payment_status === "paid" &&
-                order.status === "confirmed" &&
-                order.reservation_status === "consumed"
-            );
+            const fulfillmentMarker =
+                await findFulfillmentMarker(
+                    client,
+                    order.id
+                );
+
+            const replayState =
+                evaluateFinancialReplay({
+
+                    order,
+
+                    attempt,
+
+                    payment: existing,
+
+                    marker: fulfillmentMarker
+
+                });
+
+            const completedReplay =
+                replayState.alreadyCompleted;
+
+            // Partial or inconsistent completion
+            // evidence must not authorize fulfillment.
+
+            if (replayState.reviewRequired) {
+
+                decision = {
+
+                    eligible: false,
+
+                    review: true,
+
+                    reason: decision.review
+                        ? decision.reason
+                        : replayState.reason
+
+                };
+
+            }
 
             if (decision.eligible) {
 
@@ -858,7 +936,8 @@ async function recordPaymentObservation(
             if (
                 existing.processing_status ===
                     "completed" &&
-                !completedReplay
+                !completedReplay &&
+                !decision.review
             ) {
 
                 decision = {
@@ -900,6 +979,16 @@ async function recordPaymentObservation(
 
                     decision.reason
                 );
+
+            // Recheck the financial processing lease using
+            // the same financial transaction client.
+            //
+            // Failure triggers transaction rollback.
+
+            await assertFinancialFenceActive(
+                client,
+                lockedFence
+            );
 
             // This is an internal result.
             // It is NOT proof of completed fulfillment.

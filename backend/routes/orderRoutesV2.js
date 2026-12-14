@@ -125,7 +125,41 @@ function sendError(res, error, operation) {
 
     res.set("Cache-Control", "no-store");
 
-    const isKnownError =
+    if (
+        require("../utils/orderLifecycle")
+            .isUncertainCommitError(error)
+    ) {
+
+        const checkoutRecovery =
+            operation === "create_order";
+
+        return res.status(503).json({
+
+            code: "DATABASE_COMMIT_UNCERTAIN",
+
+            message: checkoutRecovery
+
+                ? "Checkout outcome is unconfirmed. Preserve the original idempotency key and checkout details. Do not initiate another payment."
+
+                : "The database operation could not be confirmed.",
+
+            recovery_required: true,
+
+            commit_outcome: "unknown",
+
+            safe_to_retry_automatically: false,
+
+            recovery_action: checkoutRecovery
+
+                ? "reuse_original_checkout_key"
+
+                : "check_operation_status"
+
+        });
+
+    }
+
+const isKnownError =
         error instanceof OrderError ||
         error instanceof CheckoutError ||
         error instanceof InventoryError;

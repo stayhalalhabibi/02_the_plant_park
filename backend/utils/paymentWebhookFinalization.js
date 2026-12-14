@@ -1,6 +1,12 @@
 
 "use strict";
 
+const {
+    WEBHOOK_COMPLETION_OUTCOMES,
+    inspectWebhookCompletion
+} = require("./paymentWebhookCompletion");
+
+
 // ==================================================
 // THE PLANT PARK
 // PAYMENT WEBHOOK FINALIZATION AND RETRY
@@ -402,10 +408,102 @@ function createPaymentWebhookFinalization({
 
                     if (attempts >= maxAttempts) {
 
-                        nextStatus = "review_required";
+                        // Inspect committed fulfillment before
+                        // converting an exhausted retry to review.
 
-                        errorCode =
-                            "WEBHOOK_ATTEMPTS_EXHAUSTED";
+                        const completion =
+                            await inspectWebhookCompletion(
+
+                                client,
+
+                                eventId
+
+                            );
+
+                        if (completion.eventId !== eventId) {
+
+                            throw new PaymentError(
+
+                                "WEBHOOK_COMPLETION_EVENT_MISMATCH",
+
+                                "Webhook completion identity mismatch.",
+
+                                409
+
+                            );
+
+                        }
+
+                        if (
+
+                            completion.outcome ===
+                                WEBHOOK_COMPLETION_OUTCOMES.COMPLETED &&
+
+                            completion.completed === true &&
+
+                            completion.requiresReview === false
+
+                        ) {
+
+                            nextStatus = "processed";
+
+                            errorCode = null;
+
+                        } else if (
+
+                            completion.outcome ===
+                                WEBHOOK_COMPLETION_OUTCOMES.REVIEW_REQUIRED &&
+
+                            completion.requiresReview === true &&
+
+                            completion.completed === false
+
+                        ) {
+
+                            nextStatus = "review_required";
+
+                            errorCode = normalizeReason(
+
+                                completion.reason,
+
+                                "WEBHOOK_ATTEMPTS_EXHAUSTED"
+
+                            );
+
+                        } else if (
+
+                            [
+
+                                WEBHOOK_COMPLETION_OUTCOMES.NOT_COMPLETED,
+
+                                WEBHOOK_COMPLETION_OUTCOMES.NOT_APPLICABLE
+
+                            ].includes(completion.outcome) &&
+
+                            completion.completed === false &&
+
+                            completion.requiresReview === false
+
+                        ) {
+
+                            nextStatus = "review_required";
+
+                            errorCode =
+                                "WEBHOOK_ATTEMPTS_EXHAUSTED";
+
+                        } else {
+
+                            throw new PaymentError(
+
+                                "INVALID_WEBHOOK_COMPLETION_RESULT",
+
+                                "Invalid webhook completion result.",
+
+                                500
+
+                            );
+
+                        }
 
                     } else {
 

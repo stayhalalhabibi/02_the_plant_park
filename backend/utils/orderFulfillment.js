@@ -1,8 +1,13 @@
+
 "use strict";
 
+// ==================================================
 // THE PLANT PARK
-// Atomic order fulfillment service
-// Internal service only. Do not expose directly as an API.
+// ATOMIC ORDER FULFILLMENT SERVICE
+// ==================================================
+// Internal service only.
+// Do not expose directly as an API.
+// ==================================================
 
 const {
     isValidBigIntId
@@ -35,62 +40,141 @@ const {
     rupeesToPaise
 } = require("./paymentValidation");
 
+const {
+    validateFinancialFence,
+    lockFinancialFence,
+    assertFinancialFenceIdentity,
+    assertFinancialFenceActive
+} = require("./paymentFinancialFence");
+
+const {
+    assertCompletedFinancialReplay
+} = require("./paymentReplayState");
+
+
+// ==================================================
+// 1. ERROR HANDLING
+// ==================================================
+
 function reject(code, message) {
-    throw new PaymentError(code, message, 409);
+
+    throw new PaymentError(
+        code,
+        message,
+        409
+    );
+
 }
 
+
 function requireOne(result, code) {
+
     if (result.rows.length !== 1) {
-        reject(code, "Fulfillment requires reconciliation.");
+
+        reject(
+            code,
+            "Fulfillment requires reconciliation."
+        );
+
     }
 
     return result.rows[0];
+
 }
+
+
+// ==================================================
+// 2. VALIDATE INTERNAL PAYMENT REFERENCE
+// ==================================================
 
 function validateInternalReference(reference) {
 
     if (
         !reference ||
+
         typeof reference !== "object" ||
-        !isValidBigIntId(reference.attemptId) ||
-        !isValidBigIntId(reference.transactionId) ||
+
+        !isValidBigIntId(
+            reference.attemptId
+        ) ||
+
+        !isValidBigIntId(
+            reference.transactionId
+        ) ||
+
         !isValidRazorpayPaymentId(
             reference.providerPaymentId
         )
     ) {
+
         reject(
             "INVALID_FULFILLMENT_REFERENCE",
             "Invalid internal payment reference."
         );
+
     }
 
     return {
-        orderId: validateOrderId(reference.orderId),
-        attemptId: reference.attemptId,
-        transactionId: reference.transactionId,
-        providerPaymentId: reference.providerPaymentId
+
+        orderId:
+            validateOrderId(
+                reference.orderId
+            ),
+
+        attemptId:
+            reference.attemptId,
+
+        transactionId:
+            reference.transactionId,
+
+        providerPaymentId:
+            reference.providerPaymentId
+
     };
+
 }
 
-// Lock the payment attempt after locking its order.
 
-async function lockAttempt(client, orderId, attemptId) {
+// ==================================================
+// 3. LOCK PAYMENT ATTEMPT
+// ==================================================
+// Lock the payment attempt after locking its order.
+// ==================================================
+
+async function lockAttempt(
+    client,
+    orderId,
+    attemptId
+) {
 
     const result = await client.query(
         `
         SELECT *
+
         FROM public.payment_attempts
+
         WHERE id = $1
           AND order_id = $2
+
         FOR UPDATE
         `,
-        [attemptId, orderId]
+        [
+            attemptId,
+            orderId
+        ]
     );
 
-    return requireOne(result, "PAYMENT_ATTEMPT_NOT_FOUND");
+    return requireOne(
+        result,
+        "PAYMENT_ATTEMPT_NOT_FOUND"
+    );
+
 }
 
-// Lock the persisted payment transaction.
+
+// ==================================================
+// 4. LOCK PAYMENT TRANSACTION
+// ==================================================
 
 async function lockPayment(
     client,
@@ -101,35 +185,60 @@ async function lockPayment(
     const result = await client.query(
         `
         SELECT *
+
         FROM public.payment_transactions
+
         WHERE id = $1
           AND payment_attempt_id = $2
+
         FOR UPDATE
         `,
-        [transactionId, attemptId]
+        [
+            transactionId,
+            attemptId
+        ]
     );
 
     return requireOne(
         result,
         "PAYMENT_TRANSACTION_NOT_FOUND"
     );
+
 }
 
-async function findFulfillment(client, orderId) {
+
+// ==================================================
+// 5. FIND EXISTING FULFILLMENT
+// ==================================================
+
+async function findFulfillment(
+    client,
+    orderId
+) {
 
     const result = await client.query(
         `
         SELECT *
+
         FROM public.order_fulfillments
+
         WHERE order_id = $1
         `,
-        [orderId]
+        [
+            orderId
+        ]
     );
 
     return result.rows[0] || null;
+
 }
 
-// Validate monetary and provider identity.
+
+// ==================================================
+// 6. VALIDATE PAYMENT BINDING
+// ==================================================
+// Validate monetary amount and provider identity.
+// ==================================================
 
 function assertPaymentBinding(
     order,
@@ -139,9 +248,12 @@ function assertPaymentBinding(
 ) {
 
     const expectedAmount =
-        rupeesToPaise(order.total_amount);
+        rupeesToPaise(
+            order.total_amount
+        );
 
     if (
+
         normalizeStoredAmountPaise(
             attempt.amount_paise
         ) !== expectedAmount ||
@@ -163,27 +275,35 @@ function assertPaymentBinding(
 
         (
             order.razorpay_order_id !== null &&
+
             order.razorpay_order_id !==
                 attempt.razorpay_order_id
         ) ||
 
         (
             order.razorpay_payment_id !== null &&
+
             order.razorpay_payment_id !==
                 payment.razorpay_payment_id
         )
+
     ) {
+
         reject(
             "PAYMENT_BINDING_MISMATCH",
             "Payment requires reconciliation."
         );
+
     }
 
     return expectedAmount;
+
 }
 
-// Prevent fulfillment when another financial
-// payment exists for the same order.
+
+// ==================================================
+// 7. PREVENT COMPETING FINANCIAL PAYMENTS
+// ==================================================
 
 async function assertNoCompetingPayment(
     client,
@@ -194,37 +314,58 @@ async function assertNoCompetingPayment(
     const result = await client.query(
         `
         SELECT EXISTS (
+
             SELECT 1
+
             FROM public.payment_transactions pt
+
             JOIN public.payment_attempts pa
               ON pa.id = pt.payment_attempt_id
+
             WHERE pa.order_id = $1
+
               AND pt.id <> $2
+
               AND (
+
                   pt.provider_status IN (
-                      'captured', 'refunded'
+                      'captured',
+                      'refunded'
                   )
+
                   OR pt.amount_refunded_paise > 0
+
                   OR pt.processing_status IN (
                       'completed',
                       'refund_pending',
                       'refunded'
                   )
+
               )
+
         ) AS found
         `,
-        [orderId, transactionId]
+        [
+            orderId,
+            transactionId
+        ]
     );
 
     if (result.rows[0]?.found !== false) {
+
         reject(
             "COMPETING_PAYMENT",
             "Multiple payments require reconciliation."
         );
+
     }
+
 }
 
-// Check existing fulfillment for idempotent replay.
+
+// ==================================================
+// 8. VALIDATE COMPLETED FULFILLMENT REPLAY
+// ==================================================
 
 function assertCompletedReplay(
     marker,
@@ -234,53 +375,57 @@ function assertCompletedReplay(
     amount
 ) {
 
-    // A historical fulfillment marker does not prove
-    // that the payment remains captured and unrefunded.
-    if (
-        payment.provider_status !== "captured" ||
-        (
-            payment.amount_refunded_paise !== "0" &&
-            payment.amount_refunded_paise !== 0
-        )
-    ) {
-        reject(
-            "FULFILLMENT_REFUND_REVIEW_REQUIRED",
-            "Payment requires reconciliation before fulfillment replay."
-        );
-    }
-
+    // Preserve the existing validated monetary
+    // amount supplied by assertPaymentBinding.
 
     if (
-        String(marker.payment_attempt_id) !==
-            String(attempt.id) ||
-
-        String(marker.payment_transaction_id) !==
-            String(payment.id) ||
-
         normalizeStoredAmountPaise(
             marker.amount_paise
-        ) !== amount ||
-
-        marker.currency !== "INR" ||
-
-        order.inventory_deducted !== true ||
-
-        order.payment_status !== "paid" ||
-
-        order.reservation_status !== "consumed" ||
-
-        attempt.state !== "completed" ||
-
-        payment.processing_status !== "completed"
+        ) !== amount
     ) {
+
         reject(
             "FULFILLMENT_STATE_CONFLICT",
             "Existing fulfillment requires reconciliation."
         );
+
     }
+
+
+    // Centralized financial replay validation.
+    //
+    // Validates:
+    //
+    // - Captured and unrefunded payment.
+    // - Supported post-payment order status.
+    // - Completed payment attempt.
+    // - Completed payment transaction.
+    // - Consumed inventory reservation.
+    // - Immutable fulfillment marker.
+    // - Provider payment identity.
+    // - Monetary and currency consistency.
+    //
+    // This assertion does not modify financial
+    // records or perform another fulfillment.
+
+    assertCompletedFinancialReplay({
+
+        order,
+
+        attempt,
+
+        payment,
+
+        marker
+
+    });
+
 }
 
-// Require captured and unrefunded payment evidence.
+
+// ==================================================
+// 9. VALIDATE CAPTURE ELIGIBILITY
+// ==================================================
 
 function assertCaptureEligible(
     order,
@@ -289,6 +434,7 @@ function assertCaptureEligible(
 ) {
 
     if (
+
         order.status !== "pending" ||
 
         order.payment_status !== "pending" ||
@@ -306,57 +452,104 @@ function assertCaptureEligible(
         ![0, "0"].includes(
             payment.amount_refunded_paise
         )
+
     ) {
+
         reject(
             "PAYMENT_NOT_FULFILLABLE",
             "Payment requires reconciliation."
         );
+
     }
+
 }
 
-async function assertLiveReservation(client, orderId) {
+
+// ==================================================
+// 10. VALIDATE ACTIVE INVENTORY RESERVATION
+// ==================================================
+
+async function assertLiveReservation(
+    client,
+    orderId
+) {
 
     const result = await client.query(
         `
         SELECT EXISTS (
+
             SELECT 1
+
             FROM public.orders
+
             WHERE id = $1
+
               AND reservation_status = 'active'
+
               AND reservation_expires_at >
                   clock_timestamp()
+
         ) AS valid
         `,
-        [orderId]
+        [
+            orderId
+        ]
     );
 
     if (result.rows[0]?.valid !== true) {
+
         reject(
             "RESERVATION_EXPIRED",
             "Payment requires reservation reconciliation."
         );
+
     }
+
 }
 
-// Load quantities only from persisted order items.
 
-async function loadFulfillmentItems(client, orderId) {
+// ==================================================
+// 11. LOAD TRUSTED ORDER ITEMS
+// ==================================================
+// Quantities originate from persisted order items.
+// Never use quantities supplied by the customer.
+// ==================================================
+
+async function loadFulfillmentItems(
+    client,
+    orderId
+) {
 
     const result = await client.query(
         `
-        SELECT id, plant_id, quantity
+        SELECT
+            id,
+            plant_id,
+            quantity
+
         FROM public.order_items
+
         WHERE order_id = $1
+
         ORDER BY plant_id ASC, id ASC
+
         FOR UPDATE
         `,
-        [orderId]
+        [
+            orderId
+        ]
     );
 
-    return aggregateItems(result.rows);
+    return aggregateItems(
+        result.rows
+    );
+
 }
 
-// Insert immutable fulfillment marker.
+
+// ==================================================
+// 12. INSERT IMMUTABLE FULFILLMENT MARKER
+// ==================================================
 
 async function insertFulfillment(
     client,
@@ -369,19 +562,36 @@ async function insertFulfillment(
     const result = await client.query(
         `
         INSERT INTO public.order_fulfillments (
+
             order_id,
+
             payment_attempt_id,
+
             payment_transaction_id,
+
             amount_paise,
+
             currency
+
         )
-        VALUES ($1, $2, $3, $4, 'INR')
+
+        VALUES (
+            $1,
+            $2,
+            $3,
+            $4,
+            'INR'
+        )
+
         RETURNING *
         `,
         [
             order.id,
+
             attempt.id,
+
             payment.id,
+
             amount
         ]
     );
@@ -390,51 +600,95 @@ async function insertFulfillment(
         result,
         "FULFILLMENT_INSERT_FAILED"
     );
+
 }
 
-// Complete the payment transaction.
 
-async function completePayment(client, paymentId) {
+// ==================================================
+// 13. COMPLETE PAYMENT TRANSACTION
+// ==================================================
+
+async function completePayment(
+    client,
+    paymentId
+) {
 
     const result = await client.query(
         `
         UPDATE public.payment_transactions
-        SET processing_status = 'completed',
+
+        SET
+            processing_status = 'completed',
+
             processed_at = clock_timestamp(),
+
             updated_at = clock_timestamp()
+
         WHERE id = $1
+
           AND provider_status = 'captured'
+
           AND processing_status = 'observed'
+
           AND amount_refunded_paise = 0
+
         RETURNING id
         `,
-        [paymentId]
+        [
+            paymentId
+        ]
     );
 
-    requireOne(result, "PAYMENT_COMPLETION_FAILED");
+    requireOne(
+        result,
+        "PAYMENT_COMPLETION_FAILED"
+    );
+
 }
 
-// Complete the associated payment attempt.
 
-async function completeAttempt(client, attemptId) {
+// ==================================================
+// 14. COMPLETE PAYMENT ATTEMPT
+// ==================================================
+
+async function completeAttempt(
+    client,
+    attemptId
+) {
 
     const result = await client.query(
         `
         UPDATE public.payment_attempts
-        SET state = 'completed',
+
+        SET
+            state = 'completed',
+
             last_error_code = NULL,
+
             updated_at = clock_timestamp()
+
         WHERE id = $1
+
           AND state = 'captured'
+
         RETURNING id
         `,
-        [attemptId]
+        [
+            attemptId
+        ]
     );
 
-    requireOne(result, "ATTEMPT_COMPLETION_FAILED");
+    requireOne(
+        result,
+        "ATTEMPT_COMPLETION_FAILED"
+    );
+
 }
 
-// Confirm the order and consume its reservation.
+
+// ==================================================
+// 15. CONFIRM CUSTOMER ORDER
+// ==================================================
 
 async function confirmOrder(
     client,
@@ -446,24 +700,40 @@ async function confirmOrder(
     const result = await client.query(
         `
         UPDATE public.orders
-        SET status = 'confirmed',
+
+        SET
+            status = 'confirmed',
+
             payment_status = 'paid',
+
             inventory_deducted = TRUE,
+
             reservation_status = 'consumed',
+
             razorpay_order_id = $2,
+
             razorpay_payment_id = $3
+
         WHERE id = $1
+
           AND status = 'pending'
+
           AND payment_status = 'pending'
+
           AND inventory_deducted = FALSE
+
           AND reservation_status = 'active'
+
           AND reservation_expires_at >
               clock_timestamp()
+
         RETURNING *
         `,
         [
             orderId,
+
             attempt.razorpay_order_id,
+
             payment.razorpay_payment_id
         ]
     );
@@ -472,240 +742,563 @@ async function confirmOrder(
         result,
         "ORDER_CONFIRMATION_FAILED"
     );
+
 }
 
-// Provisional cart policy:
+
+// ==================================================
+// 16. ADJUST CUSTOMER SHOPPING CART
+// ==================================================
 // Subtract purchased quantities from current cart.
 // Preserve unrelated plants and excess quantities.
+// ==================================================
 
-async function adjustCart(client, customerId, items) {
+async function adjustCart(
+    client,
+    customerId,
+    items
+) {
 
     for (const item of items) {
+
+        // Remove fully purchased cart quantities.
 
         await client.query(
             `
             DELETE FROM public.cart_items
+
             WHERE user_id = $1
+
               AND plant_id = $2
+
               AND quantity <= $3
             `,
             [
                 customerId,
+
                 item.plant_id,
+
                 item.quantity
             ]
         );
+
+
+        // Preserve quantities exceeding the
+        // purchased order quantity.
 
         await client.query(
             `
             UPDATE public.cart_items
+
             SET quantity = quantity - $3
+
             WHERE user_id = $1
+
               AND plant_id = $2
+
               AND quantity > $3
             `,
             [
                 customerId,
+
                 item.plant_id,
+
                 item.quantity
             ]
         );
+
     }
+
 }
 
+
 // ==================================================
-// MAIN ATOMIC FULFILLMENT SERVICE
+// 17. MAIN ATOMIC FULFILLMENT SERVICE
 // ==================================================
 //
-// reference must originate from our trusted internal
-// payment verification service, never req.body.
+// IMPORTANT:
 //
-// No external Razorpay calls inside this transaction.
+// - Reference must originate from trusted internal
+//   payment verification or transaction services.
+//
+// - Never pass req.body directly.
+//
+// - Customer operations do not require a webhook
+//   processing claim.
+//
+// - Webhook and recovery operations must supply a trusted
+//   internal financial fence.
+//
+// - No external Razorpay network requests inside
+//   this database transaction.
+//
+// ==================================================
 
 async function fulfillOrder(
     pool,
     customerId,
-    reference
+    reference,
+    financialFence = undefined
 ) {
 
-    customerId = validateCustomerId(customerId);
+    // ==============================================
+    // A. VALIDATE CUSTOMER
+    // ==============================================
+
+    customerId =
+        validateCustomerId(customerId);
+
+
+    // ==============================================
+    // B. VALIDATE PAYMENT REFERENCE
+    // ==============================================
 
     const paymentReference =
-        validateInternalReference(reference);
+        validateInternalReference(
+            reference
+        );
+
+
+    // ==============================================
+    // C. VALIDATE OPTIONAL FINANCIAL FENCE
+    // ==============================================
+
+    const fence =
+        validateFinancialFence(financialFence);
+
+
+    // ==============================================
+    // D. BEGIN ATOMIC FINANCIAL TRANSACTION
+    // ==============================================
 
     return runTransaction(
+
         pool,
+
         async client => {
 
-            // 1. Serialize customer operations.
+
+            // --------------------------------------
+            // D1. ACQUIRE FINANCIAL CLAIM LOCK
+            // --------------------------------------
+            //
+            // Acquire this lock before all existing
+            // financial locks.
+            //
+            // A superseded claim cannot authorize
+            // fulfillment.
+            // --------------------------------------
+
+            const lockedFence =
+                await lockFinancialFence(
+                    client,
+                    fence
+                );
+
+
+            // --------------------------------------
+            // D2. SERIALIZE CUSTOMER OPERATIONS
+            // --------------------------------------
 
             await acquireCheckoutLock(
                 client,
                 customerId
             );
 
-            // 2. Lock customer-owned order.
 
-            const order = await lockOrder(
-                client,
-                customerId,
-                paymentReference.orderId
-            );
+            // --------------------------------------
+            // D3. LOCK CUSTOMER-OWNED ORDER
+            // --------------------------------------
 
-            // 3. Lock payment attempt.
+            const order =
+                await lockOrder(
 
-            const attempt = await lockAttempt(
-                client,
-                order.id,
-                paymentReference.attemptId
-            );
+                    client,
 
-            // 4. Lock payment transaction.
+                    customerId,
 
-            const payment = await lockPayment(
-                client,
-                attempt.id,
-                paymentReference.transactionId
-            );
+                    paymentReference.orderId
 
-            // 5. Validate payment identity and amount.
+                );
 
-            const amount = assertPaymentBinding(
+
+            // --------------------------------------
+            // D4. LOCK PAYMENT ATTEMPT
+            // --------------------------------------
+
+            const attempt =
+                await lockAttempt(
+
+                    client,
+
+                    order.id,
+
+                    paymentReference.attemptId
+
+                );
+
+
+            // --------------------------------------
+            // D5. LOCK PAYMENT TRANSACTION
+            // --------------------------------------
+
+            const payment =
+                await lockPayment(
+
+                    client,
+
+                    attempt.id,
+
+                    paymentReference.transactionId
+
+                );
+
+
+            // --------------------------------------
+            // D6. VALIDATE PAYMENT IDENTITY
+            // --------------------------------------
+
+            const amount =
+                assertPaymentBinding(
+
+                    order,
+
+                    attempt,
+
+                    payment,
+
+                    paymentReference
+
+                );
+
+
+            // --------------------------------------
+            // D7. VALIDATE FINANCIAL CLAIM BINDING
+            // --------------------------------------
+
+            assertFinancialFenceIdentity({
+
+                fence: lockedFence,
+
+                expected: {
+
+                    customerId,
+
+                    orderId:
+                        paymentReference.orderId,
+
+                    attemptId:
+                        paymentReference.attemptId,
+
+                    providerOrderId:
+                        attempt.razorpay_order_id,
+
+                    providerPaymentId:
+                        paymentReference.providerPaymentId
+
+                },
+
                 order,
-                attempt,
-                payment,
-                paymentReference
-            );
 
-            // 6. Check competing financial payments.
+                attempt,
+
+                payment
+
+            });
+
+
+            // --------------------------------------
+            // D8. CHECK COMPETING PAYMENTS
+            // --------------------------------------
 
             await assertNoCompetingPayment(
+
                 client,
+
                 order.id,
+
                 payment.id
+
             );
 
-            // 7. Handle duplicate fulfillment.
 
-            const existing = await findFulfillment(
-                client,
-                order.id
-            );
+            // --------------------------------------
+            // D9. FIND EXISTING FULFILLMENT
+            // --------------------------------------
+
+            const existing =
+                await findFulfillment(
+
+                    client,
+
+                    order.id
+
+                );
+
+
+            // --------------------------------------
+            // D10. HANDLE IDEMPOTENT REPLAY
+            // --------------------------------------
 
             if (existing) {
 
                 assertCompletedReplay(
+
                     existing,
+
                     order,
+
                     attempt,
+
                     payment,
+
                     amount
+
                 );
 
+
+                // Recheck claim ownership before
+                // returning a completed replay.
+
+                await assertFinancialFenceActive(client, lockedFence);
+
+
                 return {
+
                     fulfilled: true,
+
                     replayed: true,
-                    order: serializeOrder(order)
+
+                    order:
+                        serializeOrder(order)
+
                 };
+
             }
 
-            // 8. Revalidate captured evidence.
+
+            // --------------------------------------
+            // D11. REVALIDATE CAPTURED EVIDENCE
+            // --------------------------------------
 
             assertCaptureEligible(
+
                 order,
+
                 attempt,
+
                 payment
+
             );
 
-            // 9. Verify reservation expiry.
+
+            // --------------------------------------
+            // D12. VERIFY RESERVATION EXPIRY
+            // --------------------------------------
 
             await assertLiveReservation(
+
                 client,
+
                 order.id
+
             );
 
-            // 10. Load trusted order quantities.
+
+            // --------------------------------------
+            // D13. LOAD TRUSTED ORDER QUANTITIES
+            // --------------------------------------
 
             const items =
                 await loadFulfillmentItems(
+
                     client,
+
                     order.id
+
                 );
 
-            // 11. Lock inventory in ascending order.
 
-            await lockInventory(client, items);
+            // --------------------------------------
+            // D14. LOCK INVENTORY
+            // --------------------------------------
+            //
+            // Existing inventory utility maintains
+            // consistent inventory lock ordering.
+            // --------------------------------------
 
-            // 12. Verify inventory consistency.
+            await lockInventory(
 
-            await assertReservationConsistency(
-                client
+                client,
+
+                items
+
             );
 
-            // 13. Consume reserved inventory.
+
+            // --------------------------------------
+            // D15. VERIFY INVENTORY CONSISTENCY
+            // --------------------------------------
+
+            await assertReservationConsistency(
+
+                client
+
+            );
+
+
+            // --------------------------------------
+            // D16. CONSUME RESERVED INVENTORY
+            // --------------------------------------
 
             await consumeReservation(
+
                 client,
+
                 items
+
             );
 
-            // 14. Insert immutable marker.
+
+            // --------------------------------------
+            // D17. INSERT FULFILLMENT MARKER
+            // --------------------------------------
 
             await insertFulfillment(
+
                 client,
+
                 order,
+
                 attempt,
+
                 payment,
+
                 amount
+
             );
 
-            // 15. Complete payment records.
+
+            // --------------------------------------
+            // D18. COMPLETE PAYMENT TRANSACTION
+            // --------------------------------------
 
             await completePayment(
+
                 client,
+
                 payment.id
+
             );
+
+
+            // --------------------------------------
+            // D19. COMPLETE PAYMENT ATTEMPT
+            // --------------------------------------
 
             await completeAttempt(
+
                 client,
+
                 attempt.id
+
             );
 
-            // 16. Confirm order.
 
-            const confirmed = await confirmOrder(
-                client,
-                order.id,
-                attempt,
-                payment
-            );
+            // --------------------------------------
+            // D20. CONFIRM CUSTOMER ORDER
+            // --------------------------------------
 
-            // 17. Adjust shopping cart.
+            const confirmed =
+                await confirmOrder(
+
+                    client,
+
+                    order.id,
+
+                    attempt,
+
+                    payment
+
+                );
+
+
+            // --------------------------------------
+            // D21. ADJUST CUSTOMER SHOPPING CART
+            // --------------------------------------
 
             await adjustCart(
+
                 client,
+
                 customerId,
+
                 items
+
             );
 
-            // 18. Verify final inventory consistency.
+
+            // --------------------------------------
+            // D22. VERIFY FINAL INVENTORY STATE
+            // --------------------------------------
 
             await assertReservationConsistency(
+
                 client
+
             );
 
-            // runTransaction commits all changes.
-            // Any thrown error rolls back everything.
+
+            // --------------------------------------
+            // D23. FINAL WEBHOOK CLAIM CHECK
+            // --------------------------------------
+            //
+            // Uses the same database transaction.
+            //
+            // If the claim is invalid or expired,
+            // throw an error and roll back all
+            // financial modifications.
+            // --------------------------------------
+
+            await assertFinancialFenceActive(client, lockedFence);
+
+
+            // --------------------------------------
+            // D24. RETURN SUCCESSFUL FULFILLMENT
+            // --------------------------------------
+            //
+            // runTransaction commits automatically.
+            //
+            // Any thrown error before commit
+            // triggers transaction rollback.
+            // --------------------------------------
 
             return {
+
                 fulfilled: true,
+
                 replayed: false,
-                order: serializeOrder(confirmed)
+
+                order:
+                    serializeOrder(
+                        confirmed
+                    )
+
             };
+
         }
+
     );
+
 }
 
+
+// ==================================================
+// 18. PUBLIC EXPORTS
+// ==================================================
+
 module.exports = {
+
     fulfillOrder
+
 };

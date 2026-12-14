@@ -58,6 +58,51 @@ function validateId(value, fieldName) {
 // 3. TRANSACTION MANAGEMENT
 // ======================================================
 
+
+// ==================================================
+// UNCERTAIN DATABASE COMMIT ERROR
+// ==================================================
+
+class UncertainCommitError extends Error {
+
+    constructor(cause) {
+
+        super(
+
+            "The database transaction outcome could not be confirmed.",
+
+            { cause }
+
+        );
+
+        this.name = "UncertainCommitError";
+
+        this.code = "DATABASE_COMMIT_UNCERTAIN";
+
+        this.status = 503;
+
+        this.commitOutcome = "unknown";
+
+        this.recoveryRequired = true;
+
+        this.safeToRetryAutomatically = false;
+
+    }
+
+}
+
+
+// ==================================================
+// UNCERTAIN COMMIT CLASSIFICATION
+// ==================================================
+
+function isUncertainCommitError(error) {
+
+    return error instanceof UncertainCommitError;
+
+}
+
+
 async function runTransaction(pool, operation) {
 
     if (
@@ -100,7 +145,15 @@ async function runTransaction(pool, operation) {
 
         commitAttempted = true;
 
-        await client.query("COMMIT");
+        const commitResult = await client.query("COMMIT");
+
+        if (!commitResult || commitResult.command !== "COMMIT") {
+
+            throw new Error(
+                "Database COMMIT was not confirmed."
+            );
+
+        }
 
         commitAttempted = false;
         started = false;
@@ -114,7 +167,17 @@ async function runTransaction(pool, operation) {
         // Never reuse an uncertain connection.
 
         if (commitAttempted) {
+
             discard = true;
+
+            // Do not reuse this connection or blindly
+            // repeat the financial operation.
+            //
+            // Recovery must inspect durable evidence
+            // using a fresh database connection.
+
+            throw new UncertainCommitError(error);
+
         }
 
         if (started) {
@@ -774,6 +837,10 @@ async function getOrder(
 module.exports = {
 
     OrderError,
+
+    UncertainCommitError,
+
+    isUncertainCommitError,
 
     runTransaction,
 

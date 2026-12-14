@@ -1,6 +1,12 @@
 
 "use strict";
 
+const {
+    WEBHOOK_COMPLETION_OUTCOMES,
+    inspectWebhookCompletion
+} = require("./paymentWebhookCompletion");
+
+
 // ==================================================
 // THE PLANT PARK
 // DURABLE PAYMENT WEBHOOK QUEUE
@@ -548,64 +554,172 @@ function createPaymentWebhookQueue({
 
             async client => {
 
-                const result =
-                    await client.query(`
+                // A. Lock one exhausted webhook event.
 
-                        WITH exhausted AS (
+                const selected = await client.query(
 
-                            SELECT id
+                    `
+                    SELECT id::text AS id
 
-                            FROM public.payment_webhook_events
+                    FROM public.payment_webhook_events
 
-                            WHERE recovery_ready = TRUE
+                    WHERE recovery_ready = TRUE
 
-                              AND processing_attempts >= $1
+                      AND processing_attempts >= $1
 
-                              AND (
+                      AND (
 
-                                  processing_status =
-                                      'received'
+                          processing_status = 'received'
 
-                                  OR (
+                          OR (
 
-                                      processing_status =
-                                          'retry_required'
+                              processing_status =
+                                  'retry_required'
 
-                                      AND next_retry_at <=
-                                          clock_timestamp()
+                              AND next_retry_at <=
+                                  clock_timestamp()
 
-                                  )
+                          )
 
-                                  OR (
+                          OR (
 
-                                      processing_status =
-                                          'processing'
+                              processing_status =
+                                  'processing'
 
-                                      AND lease_expires_at <=
-                                          clock_timestamp()
+                              AND lease_expires_at <=
+                                  clock_timestamp()
 
-                                  )
+                          )
 
-                              )
+                      )
 
-                            ORDER BY updated_at, id
+                    ORDER BY updated_at, id
 
-                            LIMIT $2
+                    LIMIT 1
 
-                            FOR UPDATE SKIP LOCKED
+                    FOR UPDATE SKIP LOCKED
+                    `,
 
-                        )
+                    [maxAttempts]
 
+                );
+
+                const quarantinedIds = [];
+
+                const completedIds = [];
+
+                // B. Inspect committed financial evidence.
+
+                for (const event of selected.rows) {
+
+                    const completion =
+                        await inspectWebhookCompletion(
+
+                            client,
+
+                            event.id
+
+                        );
+
+                    if (completion.eventId !== event.id) {
+
+                        throw new PaymentError(
+
+                            "WEBHOOK_COMPLETION_EVENT_MISMATCH",
+
+                            "Webhook completion identity mismatch.",
+
+                            409
+
+                        );
+
+                    }
+
+                    const completed =
+
+                        completion.outcome ===
+                            WEBHOOK_COMPLETION_OUTCOMES.COMPLETED &&
+
+                        completion.completed === true &&
+
+                        completion.requiresReview === false;
+
+                    if (
+
+                        !completed &&
+
+                        ![
+                            WEBHOOK_COMPLETION_OUTCOMES.NOT_COMPLETED,
+                            WEBHOOK_COMPLETION_OUTCOMES.REVIEW_REQUIRED,
+                            WEBHOOK_COMPLETION_OUTCOMES.NOT_APPLICABLE
+                        ].includes(completion.outcome)
+
+                    ) {
+
+                        throw new PaymentError(
+
+                            "INVALID_WEBHOOK_COMPLETION_RESULT",
+
+                            "Invalid webhook completion result.",
+
+                            500
+
+                        );
+
+                    }
+
+                    // C. Determine the durable queue state.
+
+                    const status = completed
+
+                        ? "processed"
+
+                        : "review_required";
+
+                    const reason = completed
+
+                        ? null
+
+                        : completion.requiresReview === true &&
+
+                          typeof completion.reason === "string" &&
+
+                          /^[A-Z][A-Z0-9_]{0,99}$/.test(
+                              completion.reason
+                          )
+
+                            ? completion.reason
+
+                            : "WEBHOOK_ATTEMPTS_EXHAUSTED";
+
+                    // D. Finalize the locked event.
+
+                    const updated = await client.query(
+
+                        `
                         UPDATE public.payment_webhook_events
-                            AS event
 
                         SET
 
-                            processing_status =
-                                'review_required',
+                            processing_status = $2,
 
-                            last_error_code =
-                                'WEBHOOK_ATTEMPTS_EXHAUSTED',
+                            last_error_code = $3,
+
+                            processed_at = CASE
+
+                                WHEN $2 = 'processed'
+
+                                THEN GREATEST(
+
+                                    updated_at,
+
+                                    clock_timestamp()
+
+                                )
+
+                                ELSE NULL
+
+                            END,
 
                             claim_token = NULL,
 
@@ -616,36 +730,103 @@ function createPaymentWebhookQueue({
                             next_retry_at = NULL,
 
                             updated_at = GREATEST(
-                                event.updated_at,
+
+                                updated_at,
+
                                 clock_timestamp()
+
                             )
 
-                        FROM exhausted
+                        WHERE id = $1::bigint
 
-                        WHERE event.id = exhausted.id
+                          AND recovery_ready = TRUE
 
-                        RETURNING event.id::text AS id
+                          AND processing_attempts >= $4
 
-                    `, [
+                          AND (
 
-                        maxAttempts,
+                              processing_status = 'received'
 
-                        batchSize
+                              OR (
 
-                    ]);
+                                  processing_status =
+                                      'retry_required'
 
+                                  AND next_retry_at <=
+                                      clock_timestamp()
+
+                              )
+
+                              OR (
+
+                                  processing_status =
+                                      'processing'
+
+                                  AND lease_expires_at <=
+                                      clock_timestamp()
+
+                              )
+
+                          )
+
+                        RETURNING id::text AS id
+                        `,
+
+                        [
+
+                            event.id,
+
+                            status,
+
+                            reason,
+
+                            maxAttempts
+
+                        ]
+
+                    );
+
+                    if (updated.rowCount !== 1) {
+
+                        throw new PaymentError(
+
+                            "WEBHOOK_COMPLETION_UPDATE_CONFLICT",
+
+                            "Webhook completion update conflict.",
+
+                            409
+
+                        );
+
+                    }
+
+                    if (completed) {
+
+                        completedIds.push(event.id);
+
+                    } else {
+
+                        quarantinedIds.push(event.id);
+
+                    }
+
+                }
+
+                // E. Return durable recovery results.
 
                 return Object.freeze({
 
                     quarantined:
-                        result.rows.length,
+                        quarantinedIds.length,
 
                     eventIds:
-                        Object.freeze(
-                            result.rows.map(
-                                row => row.id
-                            )
-                        )
+                        Object.freeze(quarantinedIds),
+
+                    completed:
+                        completedIds.length,
+
+                    completedEventIds:
+                        Object.freeze(completedIds)
 
                 });
 

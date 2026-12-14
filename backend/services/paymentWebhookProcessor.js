@@ -38,8 +38,9 @@ const {
 } = require("../utils/paymentTransactions");
 
 const {
-    fulfillOrder
-} = require("../utils/orderFulfillment");
+    FULFILLMENT_OUTCOMES,
+    createPaymentFulfillmentService
+} = require("./paymentFulfillmentService");
 
 const {
     getPaymentWebhookQueue
@@ -51,15 +52,10 @@ const {
 // ==================================================
 
 const PROCESSABLE_EVENTS = Object.freeze([
-
     "payment.captured",
-
     "payment.authorized",
-
     "payment.failed",
-
     "order.paid"
-
 ]);
 
 
@@ -67,11 +63,7 @@ const PROCESSABLE_EVENTS = Object.freeze([
 // 2. VALIDATE PROCESSOR DEPENDENCIES
 // ==================================================
 
-function validateDependencies(
-    pool,
-    queue,
-    adapter
-) {
+function validateDependencies(pool, queue, adapter) {
 
     if (
         !pool ||
@@ -83,19 +75,12 @@ function validateDependencies(
         !adapter ||
         typeof adapter.fetchPayment !== "function"
     ) {
-
         throw new PaymentError(
-
             "INVALID_WEBHOOK_PROCESSOR_CONFIG",
-
             "Webhook processor is unavailable.",
-
             500
-
         );
-
     }
-
 }
 
 
@@ -124,27 +109,17 @@ function validateClaimReference(claim) {
             claim.claimToken
         )
     ) {
-
         throw new PaymentError(
-
             "INVALID_WEBHOOK_PROCESSING_CLAIM",
-
             "Invalid webhook processing claim.",
-
             400
-
         );
-
     }
 
     return Object.freeze({
-
         eventId: claim.eventId,
-
         claimToken: claim.claimToken
-
     });
-
 }
 
 
@@ -152,22 +127,16 @@ function validateClaimReference(claim) {
 // 4. LOAD TRUSTED WEBHOOK PAYMENT CONTEXT
 // ==================================================
 
-async function loadWebhookContext(
-    pool,
-    claim
-) {
+async function loadWebhookContext(pool, claim) {
 
     return runTransaction(
-
         pool,
-
         async client => {
 
             // Read the authenticated event from
             // PostgreSQL, not caller-supplied IDs.
 
             const eventResult = await client.query(`
-
                 SELECT
                     id::text AS id,
                     event_type,
@@ -178,45 +147,28 @@ async function loadWebhookContext(
                 FROM public.payment_webhook_events
 
                 WHERE id = $1::bigint
-
                   AND claim_token = $2::uuid
-
                   AND processing_status = 'processing'
-
                   AND recovery_ready = TRUE
-
                   AND lease_expires_at >
                       clock_timestamp()
-
             `, [
-
                 claim.eventId,
-
                 claim.claimToken
-
             ]);
 
-
             if (eventResult.rows.length !== 1) {
-
                 throw new PaymentError(
-
                     "WEBHOOK_CLAIM_LOST",
-
                     "Webhook claim is no longer active.",
-
                     409
-
                 );
-
             }
-
 
             const event = eventResult.rows[0];
 
-
-            // Only payment events are processed
-            // automatically at this stage.
+            // Only supported payment events are
+            // processed automatically at this stage.
 
             if (
                 !PROCESSABLE_EVENTS.includes(
@@ -233,80 +185,49 @@ async function loadWebhookContext(
                     event.provider_payment_id
                 )
             ) {
-
                 throw new PaymentError(
-
                     "WEBHOOK_IDENTITY_REQUIRES_REVIEW",
-
                     "Webhook identity requires review.",
-
                     409
-
                 );
-
             }
-
 
             // Resolve ownership using persisted
             // payment attempt and order records.
 
             const mapping = await client.query(`
-
                 SELECT
-
                     pa.id::text AS attempt_id,
-
                     pa.order_id,
-
                     o.user_id AS customer_id
 
                 FROM public.payment_attempts pa
 
                 INNER JOIN public.orders o
-
                     ON o.id = pa.order_id
 
                 WHERE pa.razorpay_order_id = $1
-
             `, [
-
                 event.provider_order_id
-
             ]);
 
-
             if (mapping.rows.length === 0) {
-
                 throw new PaymentError(
-
                     "WEBHOOK_PAYMENT_ATTEMPT_NOT_FOUND",
-
                     "Payment attempt is not yet linked.",
-
                     503
-
                 );
-
             }
-
 
             if (mapping.rows.length !== 1) {
-
                 throw new PaymentError(
-
                     "WEBHOOK_PAYMENT_MAPPING_CONFLICT",
-
                     "Payment mapping requires review.",
-
                     409
-
                 );
-
             }
 
-
             const reference = mapping.rows[0];
-
 
             const customerId = validateCustomerId(
                 reference.customer_id
@@ -320,75 +241,50 @@ async function loadWebhookContext(
                 reference.attempt_id
             );
 
-
             // Maintain existing lock ordering:
             // order first, payment attempt second.
 
             const order = await lockOrder(
-
                 client,
-
                 customerId,
-
                 orderId
-
             );
-
 
             const attempt =
                 await findVerificationAttempt(
-
                     client,
-
                     orderId,
-
                     event.provider_order_id
-
                 );
-
 
             if (
                 String(attempt.id) !==
                 String(attemptId)
             ) {
-
                 throw new PaymentError(
-
                     "WEBHOOK_ATTEMPT_ID_CONFLICT",
-
                     "Payment attempt requires review.",
-
                     409
-
                 );
-
             }
-
 
             const expectedAmountPaise =
                 assertVerificationAttempt(
-
                     order,
-
                     attempt
-
                 );
 
-
-            // This is a trusted internal context.
-            // Never expose it through a public API.
+            // Trusted internal context.
+            // Never expose through a public API.
 
             return Object.freeze({
-
-                eventType:
-                    event.event_type,
+                eventType: event.event_type,
 
                 customerId,
 
                 orderId,
 
-                attemptId:
-                    attempt.id,
+                attemptId: attempt.id,
 
                 providerOrderId:
                     attempt.razorpay_order_id,
@@ -398,15 +294,10 @@ async function loadWebhookContext(
 
                 expectedAmountPaise,
 
-                currency:
-                    PAYMENT_CURRENCY
-
+                currency: PAYMENT_CURRENCY
             });
-
         }
-
     );
-
 }
 
 
@@ -422,21 +313,16 @@ function buildResult(
 ) {
 
     return Object.freeze({
+        eventId: claim.eventId,
 
-        eventId:
-            claim.eventId,
-
-        claimToken:
-            claim.claimToken,
+        claimToken: claim.claimToken,
 
         outcome,
 
         reason,
 
         ...details
-
     });
-
 }
 
 
@@ -446,20 +332,33 @@ function buildResult(
 
 function classifyProcessingError(error) {
 
-    if (error?.code === "WEBHOOK_CLAIM_LOST") {
+    // DATABASE COMMIT RECOVERY
+    // Recover using the original financial identity.
+
+    if (error?.code === "DATABASE_COMMIT_UNCERTAIN") {
 
         return {
-            outcome: "claim_lost",
-            reason: "WEBHOOK_CLAIM_LOST"
+
+            outcome: "retry_required",
+
+            reason: "DATABASE_COMMIT_UNCERTAIN"
+
         };
 
     }
 
 
-    // Known identity conflicts require review.
+    if (error?.code === "WEBHOOK_CLAIM_LOST") {
+        return {
+            outcome: "claim_lost",
+            reason: "WEBHOOK_CLAIM_LOST"
+        };
+    }
+
+    // Known identity and financial conflicts
+    // require administrative review.
 
     const reviewCodes = [
-
         "WEBHOOK_IDENTITY_REQUIRES_REVIEW",
 
         "WEBHOOK_PAYMENT_MAPPING_CONFLICT",
@@ -488,42 +387,33 @@ function classifyProcessingError(error) {
 
         "PAYMENT_NOT_FULFILLABLE",
 
-        "RESERVATION_EXPIRED"
-
+        "RESERVATION_EXPIRED",
+        "PAYMENT_AMOUNT_MISMATCH",
+        "PAYMENT_CURRENCY_MISMATCH",
+        "CONFLICTING_FULFILLMENT_EVIDENCE"
     ];
 
-
     if (reviewCodes.includes(error?.code)) {
-
         return {
-
             outcome: "review_required",
-
             reason: error.code
-
         };
-
     }
-
 
     // Unknown or temporary failures must not
     // silently discard a financial event.
 
     return {
-
         outcome: "retry_required",
 
         reason:
-
             error?.code ===
                 "WEBHOOK_PAYMENT_ATTEMPT_NOT_FOUND"
 
                 ? "WEBHOOK_PAYMENT_ATTEMPT_NOT_FOUND"
 
                 : "WEBHOOK_PROCESSING_RETRY"
-
     };
-
 }
 
 
@@ -532,24 +422,24 @@ function classifyProcessingError(error) {
 // ==================================================
 
 function createPaymentWebhookProcessor({
-
     pool,
-
     queue,
-
     adapter
-
 } = {}) {
 
     validateDependencies(
-
         pool,
-
         queue,
-
         adapter
-
     );
+
+    // Initialize shared payment fulfillment
+    // coordination using the same database pool.
+
+    const fulfillmentService =
+        createPaymentFulfillmentService({
+            pool
+        });
 
 
     // ==============================================
@@ -559,28 +449,17 @@ function createPaymentWebhookProcessor({
     async function requireActiveClaim(claim) {
 
         const renewed = await queue.renewClaim(
-
             claim.eventId,
-
             claim.claimToken
-
         );
 
-
         if (!renewed) {
-
             throw new PaymentError(
-
                 "WEBHOOK_CLAIM_LOST",
-
                 "Webhook claim is no longer active.",
-
                 409
-
             );
-
         }
-
     }
 
 
@@ -593,7 +472,6 @@ function createPaymentWebhookProcessor({
         const claim =
             validateClaimReference(input);
 
-
         try {
 
             // A. Verify current claim ownership.
@@ -605,24 +483,19 @@ function createPaymentWebhookProcessor({
 
             const context =
                 await loadWebhookContext(
-
                     pool,
-
                     claim
-
                 );
 
 
             // C. Fetch authoritative Razorpay evidence.
+            //
             // No database transaction is held here.
 
             const observation =
                 await adapter.fetchPayment(
-
                     context.providerPaymentId,
-
                     context.providerOrderId
-
                 );
 
 
@@ -636,193 +509,138 @@ function createPaymentWebhookProcessor({
 
             const recorded =
                 await recordPaymentObservation(
-
                     pool,
-
                     context,
-
-                    observation
-
+                    observation,
+                    claim
                 );
 
 
-            // F. Preserve financial review decisions.
+            // F. Recheck claim ownership before
+            // resolving the recorded evidence.
 
-            if (recorded.reviewRequired === true) {
+            await requireActiveClaim(claim);
 
-                return buildResult(
 
-                    claim,
+            // G. Resolve payment through the shared
+            // fulfillment coordination service.
+            //
+            // The same service is used by customer
+            // payment verification.
 
-                    "review_required",
-
-                    recorded.reason,
-
-                    {
-
-                        orderId:
-                            recorded.orderId,
-
-                        attemptId:
-                            recorded.attemptId,
-
-                        transactionId:
-                            recorded.transactionId
-
-                    }
-
+            const resolution =
+                await fulfillmentService.resolvePayment(
+                    context.customerId,
+                    recorded,
+                    claim
                 );
 
-            }
 
+            // H. Translate shared fulfillment outcomes
+            // into durable webhook processing outcomes.
 
-            // G. Verify an already completed payment
-            // through the existing fulfillment service.
+            switch (resolution.outcome) {
 
-            if (recorded.alreadyCompleted === true) {
+                // ----------------------------------
+                // H1. Financial review required
+                // ----------------------------------
 
-                await requireActiveClaim(claim);
+                case FULFILLMENT_OUTCOMES.REVIEW_REQUIRED:
 
-                const fulfillment =
-                    await fulfillOrder(
+                    return buildResult(
+                        claim,
 
-                        pool,
+                        "review_required",
 
-                        context.customerId,
+                        resolution.reason ||
+                            "PAYMENT_REQUIRES_REVIEW",
 
                         {
-
                             orderId:
-                                recorded.orderId,
+                                resolution.orderId,
 
                             attemptId:
-                                recorded.attemptId,
+                                resolution.attemptId,
 
                             transactionId:
-                                recorded.transactionId,
+                                resolution.transactionId,
 
-                            providerPaymentId:
-                                recorded.providerPaymentId
-
+                            fulfilled: false
                         }
-
                     );
 
 
-                if (
-                    fulfillment.fulfilled !== true ||
-                    fulfillment.replayed !== true
-                ) {
+                // ----------------------------------
+                // H2. Newly fulfilled order
+                // ----------------------------------
 
-                    throw new PaymentError(
+                case FULFILLMENT_OUTCOMES.FULFILLED:
 
-                        "FULFILLMENT_STATE_CONFLICT",
+                    return buildResult(
+                        claim,
 
-                        "Fulfillment requires review.",
+                        "processed",
 
-                        409
-
-                    );
-
-                }
-
-
-                return buildResult(
-
-                    claim,
-
-                    "processed",
-
-                    "ALREADY_FULFILLED",
-
-                    {
-
-                        orderId:
-                            recorded.orderId,
-
-                        fulfilled: true,
-
-                        replayed: true
-
-                    }
-
-                );
-
-            }
-
-
-            // H. Fulfill only eligible captured payments.
-
-            if (
-                recorded.fulfillmentCandidate === true
-            ) {
-
-                await requireActiveClaim(claim);
-
-
-                const fulfillment =
-                    await fulfillOrder(
-
-                        pool,
-
-                        context.customerId,
+                        "ORDER_FULFILLED",
 
                         {
-
                             orderId:
-                                recorded.orderId,
+                                resolution.orderId,
 
-                            attemptId:
-                                recorded.attemptId,
+                            fulfilled: true,
 
-                            transactionId:
-                                recorded.transactionId,
-
-                            providerPaymentId:
-                                recorded.providerPaymentId
-
+                            replayed: false
                         }
-
                     );
 
 
-                if (fulfillment.fulfilled !== true) {
+                // ----------------------------------
+                // H3. Existing fulfillment verified
+                // ----------------------------------
+
+                case FULFILLMENT_OUTCOMES.ALREADY_FULFILLED:
+
+                    return buildResult(
+                        claim,
+
+                        "processed",
+
+                        "ALREADY_FULFILLED",
+
+                        {
+                            orderId:
+                                resolution.orderId,
+
+                            fulfilled: true,
+
+                            replayed: true
+                        }
+                    );
+
+
+                // ----------------------------------
+                // H4. Payment remains pending
+                // ----------------------------------
+
+                case FULFILLMENT_OUTCOMES.PAYMENT_PENDING:
+
+                    // Continue to event-specific
+                    // pending payment handling.
+
+                    break;
+
+
+                // ----------------------------------
+                // H5. Unexpected fulfillment outcome
+                // ----------------------------------
+
+                default:
 
                     throw new PaymentError(
-
-                        "WEBHOOK_FULFILLMENT_INCOMPLETE",
-
-                        "Fulfillment requires retry.",
-
-                        503
-
+                        "INVALID_SHARED_FULFILLMENT_OUTCOME",
+                        "Payment fulfillment requires reconciliation.",
+                        500
                     );
-
-                }
-
-
-                return buildResult(
-
-                    claim,
-
-                    "processed",
-
-                    "ORDER_FULFILLED",
-
-                    {
-
-                        orderId:
-                            recorded.orderId,
-
-                        fulfilled: true,
-
-                        replayed:
-                            fulfillment.replayed === true
-
-                    }
-
-                );
-
             }
 
 
@@ -830,19 +648,12 @@ function createPaymentWebhookProcessor({
             // provider evidence must be retried.
 
             if (
-
                 [
-
                     "payment.captured",
-
                     "order.paid"
-
                 ].includes(context.eventType)
-
             ) {
-
                 return buildResult(
-
                     claim,
 
                     "retry_required",
@@ -850,16 +661,12 @@ function createPaymentWebhookProcessor({
                     "CAPTURE_NOT_CONFIRMED",
 
                     {
-
                         orderId:
                             recorded.orderId,
 
                         fulfilled: false
-
                     }
-
                 );
-
             }
 
 
@@ -867,7 +674,6 @@ function createPaymentWebhookProcessor({
             // do not independently fulfill an order.
 
             return buildResult(
-
                 claim,
 
                 "processed",
@@ -875,7 +681,6 @@ function createPaymentWebhookProcessor({
                 "PAYMENT_OBSERVATION_RECORDED",
 
                 {
-
                     orderId:
                         recorded.orderId,
 
@@ -883,9 +688,7 @@ function createPaymentWebhookProcessor({
 
                     providerStatus:
                         recorded.providerStatus
-
                 }
-
             );
 
 
@@ -894,19 +697,14 @@ function createPaymentWebhookProcessor({
             const decision =
                 classifyProcessingError(error);
 
-
             return buildResult(
-
                 claim,
 
                 decision.outcome,
 
                 decision.reason
-
             );
-
         }
-
     }
 
 
@@ -915,11 +713,8 @@ function createPaymentWebhookProcessor({
     // ==============================================
 
     return Object.freeze({
-
         processEvent
-
     });
-
 }
 
 
@@ -929,48 +724,34 @@ function createPaymentWebhookProcessor({
 
 let webhookProcessorInstance = null;
 
-
 function getPaymentWebhookProcessor() {
 
     if (webhookProcessorInstance !== null) {
-
         return webhookProcessorInstance;
-
     }
 
-
-    const pool = require("../config/db");
+    const pool =
+        require("../config/db");
 
     const providerClient =
         require("../config/razorpay");
 
-
     const queue =
         getPaymentWebhookQueue();
 
-
     const adapter =
         createRazorpayPaymentAdapter(
-
             providerClient
-
         );
-
 
     webhookProcessorInstance =
         createPaymentWebhookProcessor({
-
             pool,
-
             queue,
-
             adapter
-
         });
 
-
     return webhookProcessorInstance;
-
 }
 
 
@@ -979,11 +760,9 @@ function getPaymentWebhookProcessor() {
 // ==================================================
 
 module.exports = {
-
     PROCESSABLE_EVENTS,
 
     createPaymentWebhookProcessor,
 
     getPaymentWebhookProcessor
-
 };
