@@ -1,10 +1,24 @@
-
 "use strict";
 
 // ==================================================
 // THE PLANT PARK
 // PAYMENT RECONCILIATION WORKER
 // ==================================================
+
+const {
+
+    WORKER_LOCK_KEYS,
+
+    withWorkerExecutionLock
+
+} = require("../utils/workerExecutionLock");
+
+
+const {
+
+    createWorkerScheduler
+
+} = require("./workerScheduler");
 
 
 // ==================================================
@@ -14,6 +28,8 @@
 const DEFAULT_BATCH_SIZE = 10;
 
 const DEFAULT_MINIMUM_AGE_SECONDS = 120;
+
+const DEFAULT_INTERVAL_MS = 60000;
 
 const MAX_BATCH_SIZE = 50;
 
@@ -31,7 +47,11 @@ function createPaymentReconciliationWorker({
     batchSize = DEFAULT_BATCH_SIZE,
 
     minimumAgeSeconds =
-        DEFAULT_MINIMUM_AGE_SECONDS
+        DEFAULT_MINIMUM_AGE_SECONDS,
+
+    intervalMs = DEFAULT_INTERVAL_MS,
+
+    logger = console
 
 } = {}) {
 
@@ -41,7 +61,8 @@ function createPaymentReconciliationWorker({
 
     if (
         !pool ||
-        typeof pool.query !== "function"
+        typeof pool.query !== "function" ||
+        typeof pool.connect !== "function"
     ) {
 
         throw new TypeError(
@@ -50,9 +71,9 @@ function createPaymentReconciliationWorker({
 
     }
 
+
     if (
         !paymentService ||
-
         typeof paymentService.reconcileAttempt
             !== "function"
     ) {
@@ -63,14 +84,11 @@ function createPaymentReconciliationWorker({
 
     }
 
+
     if (
-
-        !Number.isInteger(batchSize) ||
-
+        !Number.isSafeInteger(batchSize) ||
         batchSize < 1 ||
-
         batchSize > MAX_BATCH_SIZE
-
     ) {
 
         throw new RangeError(
@@ -79,14 +97,11 @@ function createPaymentReconciliationWorker({
 
     }
 
+
     if (
-
-        !Number.isInteger(minimumAgeSeconds) ||
-
+        !Number.isSafeInteger(minimumAgeSeconds) ||
         minimumAgeSeconds < 120 ||
-
         minimumAgeSeconds > 86400
-
     ) {
 
         throw new RangeError(
@@ -97,14 +112,7 @@ function createPaymentReconciliationWorker({
 
 
     // ==============================================
-    // B. LOCAL WORKER STATE
-    // ==============================================
-
-    let running = false;
-
-
-    // ==============================================
-    // C. FIND UNRESOLVED PAYMENT ATTEMPTS
+    // B. FIND UNRESOLVED PAYMENT ATTEMPTS
     // ==============================================
 
     async function findPendingAttempts() {
@@ -113,8 +121,11 @@ function createPaymentReconciliationWorker({
 
             `
             SELECT
+
                 pa.id::text AS attempt_id,
+
                 pa.order_id,
+
                 o.user_id AS customer_id
 
             FROM public.payment_attempts pa
@@ -123,18 +134,25 @@ function createPaymentReconciliationWorker({
                 ON o.id = pa.order_id
 
             WHERE pa.state IN (
+
                 'creating',
+
                 'creation_unknown'
+
             )
 
             AND pa.razorpay_order_id IS NULL
 
             AND pa.updated_at <=
+
                 statement_timestamp()
+
                 - ($1::integer * INTERVAL '1 second')
 
             ORDER BY
+
                 pa.updated_at ASC,
+
                 pa.id ASC
 
             LIMIT $2
@@ -153,33 +171,24 @@ function createPaymentReconciliationWorker({
 
 
     // ==============================================
-    // D. EXECUTE ONE RECOVERY BATCH
+    // C. EXECUTE ONE RECONCILIATION BATCH
     // ==============================================
 
-    async function runOnce() {
+    async function executeBatch({
 
-        // Prevent overlapping batches within
-        // this worker instance.
+        isStopping,
 
-        if (running) {
+        assertLockConnection
 
-            return {
-
-                skipped: true,
-
-                reason: "WORKER_ALREADY_RUNNING"
-
-            };
-
-        }
-
-        running = true;
+    }) {
 
         const summary = {
 
             skipped: false,
 
             selected: 0,
+
+            processed: 0,
 
             linked: 0,
 
@@ -189,119 +198,267 @@ function createPaymentReconciliationWorker({
 
             reviewRequired: 0,
 
-            errors: 0
+            errors: 0,
+
+            deferred: 0
 
         };
 
-        try {
 
-            const attempts =
-                await findPendingAttempts();
+        if (isStopping()) {
 
-            summary.selected = attempts.length;
+            return Object.freeze({
 
+                skipped: true,
 
-            // Process sequentially to limit
-            // concurrent provider requests.
+                reason: "WORKER_STOPPING"
 
-            for (const attempt of attempts) {
+            });
 
-                try {
-
-                    const result =
-                        await paymentService
-                            .reconcileAttempt(
-
-                                attempt.customer_id,
-
-                                attempt.order_id,
-
-                                attempt.attempt_id
-
-                            );
+        }
 
 
-                    switch (result.outcome) {
-
-                        case "linked":
-
-                            summary.linked++;
-
-                            if (result.requiresReview) {
-
-                                summary.reviewRequired++;
-
-                            }
-
-                            break;
+        assertLockConnection();
 
 
-                        case "already_processed":
-
-                            summary.alreadyProcessed++;
-
-                            break;
+        const attempts =
+            await findPendingAttempts();
 
 
-                        case "ambiguous":
+        summary.selected = attempts.length;
 
-                        case "conflict":
+
+        // Process sequentially to limit
+        // concurrent provider requests.
+
+        for (const attempt of attempts) {
+
+            if (isStopping()) {
+
+                break;
+
+            }
+
+
+            assertLockConnection();
+
+            summary.processed++;
+
+
+            try {
+
+                const result = await paymentService
+                    .reconcileAttempt(
+
+                        attempt.customer_id,
+
+                        attempt.order_id,
+
+                        attempt.attempt_id
+
+                    );
+
+
+                switch (result.outcome) {
+
+                    case "linked":
+
+                        summary.linked++;
+
+                        if (result.requiresReview) {
 
                             summary.reviewRequired++;
 
-                            break;
+                        }
+
+                        break;
 
 
-                        case "not_found":
+                    case "already_processed":
 
-                        case "search_incomplete":
+                        summary.alreadyProcessed++;
 
-                            summary.unresolved++;
-
-                            break;
+                        break;
 
 
-                        default:
+                    case "ambiguous":
 
-                            summary.errors++;
+                    case "conflict":
 
-                    }
+                        summary.reviewRequired++;
+
+                        break;
+
+
+                    case "not_found":
+
+                    case "search_incomplete":
+
+                        summary.unresolved++;
+
+                        break;
+
+
+                    default:
+
+                        summary.errors++;
+
+                }
+
+            } catch {
+
+                summary.errors++;
+
+
+                try {
+
+                    logger?.error?.(
+
+                        "Payment reconciliation attempt failed."
+
+                    );
 
                 } catch {
 
-                    summary.errors++;
-
-                    // Never log raw provider payloads,
-                    // credentials or customer details.
-
-                    console.error(
-                        "Payment recovery attempt failed."
-                    );
+                    // Ignore logging failures.
 
                 }
 
             }
 
-            return Object.freeze(summary);
 
-        } finally {
-
-            running = false;
+            assertLockConnection();
 
         }
+
+
+        summary.deferred =
+
+            summary.selected -
+
+            summary.processed;
+
+
+        return Object.freeze(summary);
 
     }
 
 
     // ==============================================
-    // E. PUBLIC WORKER INTERFACE
+    // D. DISTRIBUTED EXECUTION
+    // ==============================================
+
+    async function executeCycle({
+
+        isStopping
+
+    }) {
+
+        if (isStopping()) {
+
+            return Object.freeze({
+
+                skipped: true,
+
+                reason: "WORKER_STOPPING"
+
+            });
+
+        }
+
+
+        const execution =
+            await withWorkerExecutionLock(
+
+                pool,
+
+                WORKER_LOCK_KEYS
+                    .PAYMENT_RECONCILIATION,
+
+                async (assertLockConnection) => {
+
+                    return executeBatch({
+
+                        isStopping,
+
+                        assertLockConnection
+
+                    });
+
+                }
+
+            );
+
+
+        if (!execution.acquired) {
+
+            return Object.freeze({
+
+                skipped: true,
+
+                reason: execution.reason
+
+            });
+
+        }
+
+
+        return execution.result;
+
+    }
+
+
+    // ==============================================
+    // E. REUSABLE WORKER SCHEDULER
+    // ==============================================
+
+    const scheduler = createWorkerScheduler({
+
+        name: "payment-reconciliation",
+
+        intervalMs,
+
+        operation: executeCycle,
+
+        logger
+
+    });
+
+
+    // ==============================================
+    // F. WORKER STATUS
+    // ==============================================
+
+    function getStatus() {
+
+        return Object.freeze({
+
+            ...scheduler.getStatus(),
+
+            batchSize,
+
+            minimumAgeSeconds
+
+        });
+
+    }
+
+
+    // ==============================================
+    // G. PUBLIC WORKER INTERFACE
     // ==============================================
 
     return Object.freeze({
 
-        runOnce,
+        start: scheduler.start,
 
-        isRunning: () => running
+        stop: scheduler.stop,
+
+        runOnce: scheduler.runOnce,
+
+        isRunning: scheduler.isRunning,
+
+        getStatus
 
     });
 
@@ -312,8 +469,16 @@ function createPaymentReconciliationWorker({
 // 3. PUBLIC EXPORTS
 // ==================================================
 
-module.exports = {
+module.exports = Object.freeze({
+
+    DEFAULT_BATCH_SIZE,
+
+    DEFAULT_MINIMUM_AGE_SECONDS,
+
+    DEFAULT_INTERVAL_MS,
+
+    MAX_BATCH_SIZE,
 
     createPaymentReconciliationWorker
 
-};
+});
