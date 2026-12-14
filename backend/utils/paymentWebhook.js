@@ -19,6 +19,10 @@ const {
 } = require("./inputValidation");
 
 const {
+    extractWebhookIdentity
+} = require("./paymentWebhookIdentity");
+
+const {
     assertWebhookSignature,
     validateWebhookEventId,
     hashWebhookPayload,
@@ -157,27 +161,18 @@ function parseWebhookPayload(rawBody) {
 // ==================================================
 
 function authenticateWebhook({
-
     rawBody,
-
     signature,
-
     eventId,
-
     webhookSecret
-
 } = {}) {
 
-    // Verify original bytes before parsing.
+    // Authenticate original bytes before parsing.
 
     assertWebhookSignature({
-
         rawBody,
-
         signature,
-
         webhookSecret
-
     });
 
     const providerEventId =
@@ -189,19 +184,21 @@ function authenticateWebhook({
     const payloadHash =
         hashWebhookPayload(rawBody);
 
+    const identity =
+        extractWebhookIdentity(payload);
+
     return Object.freeze({
 
         providerEventId,
 
-        eventType:
-            payload.event,
+        eventType: payload.event,
 
         payloadHash,
 
         supported:
-            SUPPORTED_EVENTS.includes(
-                payload.event
-            )
+            SUPPORTED_EVENTS.includes(payload.event),
+
+        ...identity
 
     });
 
@@ -212,119 +209,152 @@ function authenticateWebhook({
 // 5. REGISTER DURABLE WEBHOOK EVENT
 // ==================================================
 
-async function registerWebhookEvent(
-    pool,
-    event
-) {
+async function registerWebhookEvent(pool, event) {
 
-    return runTransaction(
+    return runTransaction(pool, async client => {
 
-        pool,
+        // A. Persist authenticated recovery information.
 
-        async client => {
+        const inserted = await client.query(`
 
-            // --------------------------------------
-            // A. INSERT EVENT IF NOT ALREADY PRESENT
-            // --------------------------------------
+            INSERT INTO public.payment_webhook_events (
 
-            const inserted =
-                await client.query(
+                provider_event_id,
+                event_type,
+                payload_sha256,
+                provider_order_id,
+                provider_payment_id,
+                provider_refund_id,
+                recovery_ready,
+                processing_status,
+                last_error_code,
+                processed_at
 
-                    `
-                    INSERT INTO
-                        public.payment_webhook_events (
-                            provider_event_id,
-                            event_type,
-                            payload_sha256
-                        )
-                    VALUES ($1, $2, $3)
-                    ON CONFLICT (provider_event_id)
-                    DO NOTHING
-                    RETURNING *
-                    `,
+            )
 
-                    [
+            VALUES (
 
-                        event.providerEventId,
+                $1, $2, $3, $4, $5,
+                $6, $7, $8, $9,
 
-                        event.eventType,
+                CASE
+                    WHEN $8 = 'ignored'
+                    THEN statement_timestamp()
+                    ELSE NULL
+                END
 
-                        event.payloadHash
+            )
 
-                    ]
+            ON CONFLICT (provider_event_id)
+            DO NOTHING
 
-                );
+            RETURNING *
 
+        `, [
 
-            if (inserted.rows.length === 1) {
+            event.providerEventId,
+            event.eventType,
+            event.payloadHash,
+            event.providerOrderId,
+            event.providerPaymentId,
+            event.providerRefundId,
+            event.recoveryReady,
+            event.processingStatus,
+            event.errorCode
 
-                return {
+        ]);
 
-                    event: inserted.rows[0],
+        if (inserted.rows.length === 1) {
 
-                    duplicate: false
+            return {
+                event: inserted.rows[0],
+                duplicate: false
+            };
 
-                };
-
-            }
-
-
-            // --------------------------------------
-            // B. RETRIEVE EXISTING EVENT
-            // --------------------------------------
-
-            const existing =
-                await client.query(
-
-                    `
-                    SELECT *
-                    FROM public.payment_webhook_events
-                    WHERE provider_event_id = $1
-                    FOR UPDATE
-                    `,
-
-                    [event.providerEventId]
-
-                );
+        }
 
 
-            if (existing.rows.length !== 1) {
+        // B. Retrieve existing event under row lock.
 
-                throw new PaymentError(
+        const existing = await client.query(`
 
-                    "WEBHOOK_REGISTRATION_CONFLICT",
+            SELECT *
+            FROM public.payment_webhook_events
+            WHERE provider_event_id = $1
+            FOR UPDATE
 
-                    "Webhook requires reconciliation.",
+        `, [event.providerEventId]);
 
-                    503
+        if (existing.rows.length !== 1) {
 
-                );
+            throw new PaymentError(
 
-            }
+                "WEBHOOK_REGISTRATION_CONFLICT",
+
+                "Webhook requires reconciliation.",
+
+                503
+
+            );
+
+        }
+
+        const stored = existing.rows[0];
 
 
-            const stored = existing.rows[0];
+        // C. Protect immutable event identity.
+
+        if (
+            stored.event_type !== event.eventType ||
+            stored.payload_sha256 !== event.payloadHash
+        ) {
+
+            throw new PaymentError(
+
+                "WEBHOOK_EVENT_CONFLICT",
+
+                "Webhook event identity conflict.",
+
+                409
+
+            );
+
+        }
 
 
-            // --------------------------------------
-            // C. PROTECT IMMUTABLE EVENT IDENTITY
-            // --------------------------------------
+        // D. Protect previously stored provider IDs.
+
+        const identityPairs = [
+
+            [
+                stored.provider_order_id,
+                event.providerOrderId
+            ],
+
+            [
+                stored.provider_payment_id,
+                event.providerPaymentId
+            ],
+
+            [
+                stored.provider_refund_id,
+                event.providerRefundId
+            ]
+
+        ];
+
+        for (const [previous, incoming] of identityPairs) {
 
             if (
-
-                stored.event_type !==
-                    event.eventType ||
-
-                stored.payload_sha256 !==
-                    event.payloadHash
-
+                previous !== null &&
+                previous !== incoming
             ) {
 
                 throw new PaymentError(
 
-                    "WEBHOOK_EVENT_CONFLICT",
+                    "WEBHOOK_PROVIDER_ID_CONFLICT",
 
-                    "Webhook event identity conflict.",
+                    "Webhook provider identity conflict.",
 
                     409
 
@@ -332,14 +362,70 @@ async function registerWebhookEvent(
 
             }
 
+        }
 
-            // --------------------------------------
-            // D. RETURN EXISTING EVENT
-            // --------------------------------------
+
+        // E. Recover eligible historical events
+        // from an authenticated identical redelivery.
+
+        if (
+            stored.processing_status === "review_required" &&
+
+            stored.last_error_code ===
+                "LEGACY_RECOVERY_DATA_MISSING" &&
+
+            stored.recovery_ready === false &&
+
+            event.recoveryReady === true
+        ) {
+
+            const recovered = await client.query(`
+
+                UPDATE public.payment_webhook_events
+
+                SET
+                    provider_order_id = $2,
+                    provider_payment_id = $3,
+                    provider_refund_id = $4,
+                    recovery_ready = TRUE,
+                    processing_status = 'received',
+                    last_error_code = NULL,
+
+                    updated_at = GREATEST(
+                        updated_at,
+                        clock_timestamp()
+                    )
+
+                WHERE id = $1
+
+                RETURNING *
+
+            `, [
+
+                stored.id,
+                event.providerOrderId,
+                event.providerPaymentId,
+                event.providerRefundId
+
+            ]);
+
+            if (recovered.rows.length !== 1) {
+
+                throw new PaymentError(
+
+                    "WEBHOOK_RECOVERY_CONFLICT",
+
+                    "Webhook recovery failed.",
+
+                    503
+
+                );
+
+            }
 
             return {
 
-                event: stored,
+                event: recovered.rows[0],
 
                 duplicate: true
 
@@ -347,7 +433,20 @@ async function registerWebhookEvent(
 
         }
 
-    );
+
+        // F. Preserve existing processing state.
+        // Duplicate deliveries must not reset claims,
+        // retries, completed events or manual reviews.
+
+        return {
+
+            event: stored,
+
+            duplicate: true
+
+        };
+
+    });
 
 }
 
@@ -380,11 +479,17 @@ function serializeWebhookResult(
         processingAttempts:
             event.processing_attempts,
 
+        recoveryReady:
+            event.recovery_ready === true,
+
         duplicate:
             registration.duplicate,
 
         supported:
             authenticatedEvent.supported,
+
+        requiresReview:
+            event.processing_status === "review_required",
 
         terminal:
             ["processed", "ignored"].includes(
