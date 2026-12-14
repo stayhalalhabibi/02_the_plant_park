@@ -1,3 +1,4 @@
+
 "use strict";
 
 const { randomBytes } = require("node:crypto");
@@ -32,6 +33,7 @@ function validateAttemptId(value) {
         /[\r\n]/.test(value) ||
         BigInt(value) > 9223372036854775807n
     ) {
+
         throw new PaymentError(
             "INVALID_ATTEMPT_ID",
             "Invalid payment attempt.",
@@ -65,6 +67,7 @@ async function assertPayableOrder(client, order) {
         order.inventory_deducted !== false ||
         order.reservation_status !== "active"
     ) {
+
         throw new PaymentError(
             "ORDER_NOT_PAYABLE",
             "Order is not available for payment.",
@@ -334,22 +337,80 @@ async function lockPaymentAttempt(
 
 
 // ==================================================
-// 8. LINK VERIFIED PROVIDER ORDER
+// 8. RECONCILIATION SNAPSHOT PROTECTION
 // ==================================================
+
+function assertReconciliationSnapshot(
+    attempt,
+    expectedSnapshot
+) {
+
+    // Preserve compatibility with the existing
+    // normal payment creation flow.
+
+    if (expectedSnapshot === undefined) {
+        return;
+    }
+
+    if (
+        expectedSnapshot === null ||
+
+        typeof expectedSnapshot !== "object" ||
+
+        Array.isArray(expectedSnapshot) ||
+
+        expectedSnapshot.id !== attempt.id ||
+
+        expectedSnapshot.receipt !== attempt.receipt ||
+
+        expectedSnapshot.currency !== attempt.currency ||
+
+        expectedSnapshot.razorpay_order_id !== null ||
+
+        ![
+            "creating",
+            "creation_unknown"
+        ].includes(expectedSnapshot.state) ||
+
+        normalizeStoredAmountPaise(
+            expectedSnapshot.amount_paise
+        ) !== normalizeStoredAmountPaise(
+            attempt.amount_paise
+        )
+    ) {
+
+        throw new PaymentError(
+            "STALE_RECONCILIATION_SNAPSHOT",
+            "Payment requires reconciliation.",
+            409
+        );
+    }
+}
+
+
+// ==================================================
+// 9. LINK VERIFIED PROVIDER ORDER
+// ==================================================
+
 
 async function linkProviderOrder(
     pool,
     customerId,
     orderId,
     attemptId,
-    providerResponse
+    providerResponse,
+    expectedSnapshot = undefined
 ) {
-
     customerId = validateCustomerId(customerId);
     orderId = validateOrderId(orderId);
     attemptId = validateAttemptId(attemptId);
 
+    const isReconciliation =
+        expectedSnapshot !== undefined;
+
     return runTransaction(pool, async client => {
+
+        // 1. Acquire locks in the established order.
 
         const order = await lockOrder(
             client,
@@ -363,11 +424,21 @@ async function linkProviderOrder(
             attemptId
         );
 
+        // 2. Validate trusted financial information.
+
+        assertReconciliationSnapshot(
+            attempt,
+            expectedSnapshot
+        );
+
         const amount = rupeesToPaise(
             order.total_amount
         );
 
-        assertAttemptMatchesOrder(attempt, amount);
+        assertAttemptMatchesOrder(
+            attempt,
+            amount
+        );
 
         const provider = validateProviderOrder(
             providerResponse,
@@ -377,29 +448,67 @@ async function linkProviderOrder(
             }
         );
 
-        // Idempotent linking of the same provider ID.
+        // 3. Reject conflicting provider identities.
 
         if (
+            attempt.razorpay_order_id !== null &&
+            attempt.razorpay_order_id !== provider.id
+        ) {
+            throw new PaymentError(
+                "PROVIDER_ORDER_CONFLICT",
+                "Payment requires reconciliation.",
+                409
+            );
+        }
+
+        // 4. Preserve an existing review state.
+
+        if (
+            isReconciliation &&
+            attempt.state === "review_required" &&
+            attempt.razorpay_order_id === provider.id
+        ) {
+            return attempt;
+        }
+
+        // 5. Preserve the original payment creation
+        // interface for an already-linked attempt.
+
+        if (
+            !isReconciliation &&
             attempt.state === "awaiting_payment" &&
             attempt.razorpay_order_id === provider.id
         ) {
-
             await assertPayableOrder(client, order);
 
             return attempt;
         }
 
-        if (
-            attempt.state !== "creating" &&
-            attempt.state !== "creation_unknown"
-        ) {
+        // 6. Identify eligible state transitions.
 
+        const isUnresolved = [
+            "creating",
+            "creation_unknown"
+        ].includes(attempt.state);
+
+        const isConcurrentLink = (
+            isReconciliation &&
+            attempt.state === "awaiting_payment" &&
+            attempt.razorpay_order_id === provider.id
+        );
+
+        // Never downgrade captured or completed
+        // attempts, or reopen closed attempts.
+
+        if (!isUnresolved && !isConcurrentLink) {
             throw new PaymentError(
                 "INVALID_ATTEMPT_TRANSITION",
                 "Payment requires reconciliation.",
                 409
             );
         }
+
+        // 7. Recheck reservation validity.
 
         const expiry = await client.query(
             `
@@ -423,12 +532,57 @@ async function linkProviderOrder(
             order.razorpay_payment_id === null
         );
 
+        // 8. Concurrent recovery of an already
+        // linked provider order.
+
+        if (isConcurrentLink) {
+
+            // Same provider and eligible checkout:
+            // no additional database write.
+
+            if (canOpenCheckout) {
+                return attempt;
+            }
+
+            // Attempted, paid or no longer eligible:
+            // preserve provider identity and escalate.
+
+            const result = await client.query(
+                `
+                UPDATE public.payment_attempts
+                SET state = 'review_required',
+                    last_error_code =
+                        'PROVIDER_ORDER_REVIEW_REQUIRED',
+                    updated_at = clock_timestamp()
+                WHERE id = $1
+                  AND order_id = $2
+                  AND razorpay_order_id = $3
+                  AND state = 'awaiting_payment'
+                RETURNING *
+                `,
+                [
+                    attemptId,
+                    orderId,
+                    provider.id
+                ]
+            );
+
+            if (result.rows.length !== 1) {
+                throw new PaymentError(
+                    "PROVIDER_LINK_FAILED",
+                    "Payment requires reconciliation.",
+                    409
+                );
+            }
+
+            return result.rows[0];
+        }
+
+        // 9. Link a previously unresolved attempt.
+
         const nextState = canOpenCheckout
             ? "awaiting_payment"
             : "review_required";
-
-        // Preserve the provider ID even if the
-        // reservation expired during the API call.
 
         const result = await client.query(
             `
@@ -458,7 +612,6 @@ async function linkProviderOrder(
         );
 
         if (result.rows.length !== 1) {
-
             throw new PaymentError(
                 "PROVIDER_LINK_FAILED",
                 "Payment requires reconciliation.",
@@ -472,7 +625,7 @@ async function linkProviderOrder(
 
 
 // ==================================================
-// 9. RECORD UNCERTAIN PROVIDER CREATION
+// 10. RECORD UNCERTAIN PROVIDER CREATION
 // ==================================================
 
 async function markCreationUnknown(
@@ -536,7 +689,7 @@ async function markCreationUnknown(
 
 
 // ==================================================
-// 10. PUBLIC EXPORTS
+// 11. PUBLIC EXPORTS
 // ==================================================
 
 module.exports = {
@@ -547,6 +700,7 @@ module.exports = {
     assertAttemptMatchesOrder,
     preparePaymentAttempt,
     lockPaymentAttempt,
+    assertReconciliationSnapshot,
     linkProviderOrder,
     markCreationUnknown
 };
