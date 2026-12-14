@@ -38,7 +38,11 @@ const {
 } = require("../utils/paymentTransactions");
 
 const {
-    FULFILLMENT_OUTCOMES,
+    PAYMENT_OUTCOMES: FULFILLMENT_OUTCOMES,
+    assertPaymentOutcomeConsistency
+} = require("../utils/paymentOutcomes");
+
+const {
     createPaymentFulfillmentService
 } = require("./paymentFulfillmentService");
 
@@ -538,6 +542,8 @@ function createPaymentWebhookProcessor({
 
             // H. Translate shared fulfillment outcomes
             // into durable webhook processing outcomes.
+
+            assertPaymentOutcomeConsistency(resolution);
 
             switch (resolution.outcome) {
 

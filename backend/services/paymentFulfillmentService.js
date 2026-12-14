@@ -31,21 +31,12 @@ const {
 // 1. UNIFIED FULFILLMENT OUTCOMES
 // ==================================================
 
-const FULFILLMENT_OUTCOMES = Object.freeze({
-
-    FULFILLED:
-        "fulfilled",
-
-    ALREADY_FULFILLED:
-        "already_fulfilled",
-
-    PAYMENT_PENDING:
-        "payment_pending",
-
-    REVIEW_REQUIRED:
-        "review_required"
-
-});
+const {
+    PAYMENT_OUTCOMES: FULFILLMENT_OUTCOMES,
+    getPaymentOutcomeFlags,
+    assertPaymentOutcomeConsistency,
+    normalizePaymentOutcomeReason
+} = require("../utils/paymentOutcomes");
 
 
 const PROVIDER_STATUSES = Object.freeze([
@@ -182,18 +173,17 @@ function buildResult(
     details = {}
 ) {
 
-    return Object.freeze({
+    const flags = getPaymentOutcomeFlags(outcome);
+
+    const result = Object.freeze({
 
         outcome,
 
-        orderId:
-            evidence.orderId,
+        orderId: evidence.orderId,
 
-        attemptId:
-            evidence.attemptId,
+        attemptId: evidence.attemptId,
 
-        transactionId:
-            evidence.transactionId,
+        transactionId: evidence.transactionId,
 
         providerPaymentId:
             evidence.providerPaymentId,
@@ -202,25 +192,25 @@ function buildResult(
             evidence.providerStatus,
 
         processingStatus:
+            details.processingStatus ??
             evidence.processingStatus,
 
-        fulfilled: false,
+        fulfilled: flags.fulfilled,
 
-        replayed: false,
+        replayed: flags.replayed,
 
-        reviewRequired:
+        reviewRequired: flags.reviewRequired,
 
-            outcome ===
-                FULFILLMENT_OUTCOMES.REVIEW_REQUIRED,
+        reason: normalizePaymentOutcomeReason(
+            details.reason,
+            evidence.reason
+        ),
 
-        reason:
-            evidence.reason,
-
-        order: null,
-
-        ...details
+        order: details.order ?? null
 
     });
+
+    return assertPaymentOutcomeConsistency(result);
 
 }
 

@@ -1,6 +1,11 @@
 
 "use strict";
 
+const {
+    assertPaymentOutcomeConsistency
+} = require("../utils/paymentOutcomes");
+
+
 // ==================================================
 // THE PLANT PARK
 // CENTRAL PAYMENT SERVICE
@@ -233,7 +238,9 @@ function createPaymentService({
         // serialize this result before returning it
         // to the customer.
 
-        return fulfillment;
+        return assertPaymentOutcomeConsistency(
+            fulfillment
+        );
 
     }
 

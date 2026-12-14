@@ -29,13 +29,24 @@ const {
 // 1. SERVICE OUTCOMES
 // ==================================================
 
+const {
+    PAYMENT_OUTCOMES,
+    PAYMENT_OPERATION_OUTCOMES,
+    isValidPaymentOutcome,
+    getPaymentOutcomeFlags,
+    assertPaymentOutcomeConsistency
+} = require("../utils/paymentOutcomes");
+
 const SERVICE_OUTCOMES = Object.freeze({
-    FULFILLED: "fulfilled",
-    ALREADY_FULFILLED: "already_fulfilled",
-    PAYMENT_PENDING: "payment_pending",
-    RETRY_REQUIRED: "retry_required",
-    REVIEW_REQUIRED: "review_required",
-    CLAIM_LOST: "claim_lost"
+
+    ...PAYMENT_OUTCOMES,
+
+    RETRY_REQUIRED:
+        PAYMENT_OPERATION_OUTCOMES.RETRY_REQUIRED,
+
+    CLAIM_LOST:
+        PAYMENT_OPERATION_OUTCOMES.CLAIM_LOST
+
 });
 
 
@@ -190,21 +201,15 @@ function normalizeRecoveryReason(
 // ==================================================
 
 function buildServiceResult(
-
     claim,
     outcome,
     reason,
     details = {}
-
 ) {
 
-    const reference =
-        validateRecoveryClaim(claim);
+    const reference = validateRecoveryClaim(claim);
 
-    if (
-        !Object.values(SERVICE_OUTCOMES)
-            .includes(outcome)
-    ) {
+    if (!Object.values(SERVICE_OUTCOMES).includes(outcome)) {
 
         reject(
             "INVALID_RECOVERY_SERVICE_OUTCOME",
@@ -212,6 +217,16 @@ function buildServiceResult(
         );
 
     }
+
+    const flags = isValidPaymentOutcome(outcome)
+
+        ? getPaymentOutcomeFlags(outcome)
+
+        : {
+            fulfilled: false,
+            replayed: false,
+            reviewRequired: false
+        };
 
     return Object.freeze({
 
@@ -223,18 +238,11 @@ function buildServiceResult(
         providerPaymentId:
             details.providerPaymentId ?? null,
 
-        fulfilled:
-            outcome === SERVICE_OUTCOMES.FULFILLED ||
-            outcome ===
-                SERVICE_OUTCOMES.ALREADY_FULFILLED,
+        fulfilled: flags.fulfilled,
 
-        replayed:
-            outcome ===
-                SERVICE_OUTCOMES.ALREADY_FULFILLED,
+        replayed: flags.replayed,
 
-        requiresReview:
-            outcome ===
-                SERVICE_OUTCOMES.REVIEW_REQUIRED,
+        requiresReview: flags.reviewRequired,
 
         attemptId: reference.attemptId,
 
@@ -917,9 +925,11 @@ function createPaymentRecoveryService({
             // M. Map shared fulfillment outcomes
             // ======================================
 
+            assertPaymentOutcomeConsistency(fulfillment);
+
             switch (fulfillment.outcome) {
 
-                case "fulfilled":
+                case PAYMENT_OUTCOMES.FULFILLED:
 
                     if (
                         fulfillment.fulfilled !== true ||
@@ -947,7 +957,7 @@ function createPaymentRecoveryService({
                     );
 
 
-                case "already_fulfilled":
+                case PAYMENT_OUTCOMES.ALREADY_FULFILLED:
 
                     if (
                         fulfillment.fulfilled !== true ||
@@ -975,7 +985,7 @@ function createPaymentRecoveryService({
                     );
 
 
-                case "review_required":
+                case PAYMENT_OUTCOMES.REVIEW_REQUIRED:
 
                     return buildServiceResult(
 
@@ -991,7 +1001,7 @@ function createPaymentRecoveryService({
                     );
 
 
-                case "payment_pending":
+                case PAYMENT_OUTCOMES.PAYMENT_PENDING:
 
                     return buildServiceResult(
 
