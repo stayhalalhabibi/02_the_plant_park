@@ -1,3 +1,4 @@
+
 "use strict";
 
 // ==================================================
@@ -13,16 +14,16 @@ const {
     validateRecoveryOptions
 } = require("../utils/paymentRecoveryState");
 
+const {
+    validateRecoveryOptions: validateAuditRecoveryOptions
+} = require("../utils/adminAuditRecoveryState");
+
 
 // ==================================================
 // 1. BOOLEAN CONFIGURATION
 // ==================================================
 
-function readBoolean(
-    env,
-    key,
-    defaultValue = false
-) {
+function readBoolean(env, key, defaultValue = false) {
 
     const value = env[key];
 
@@ -41,7 +42,6 @@ function readBoolean(
     throw new Error(
         `${key} must be true or false.`
     );
-
 }
 
 
@@ -67,11 +67,9 @@ function readInteger(
         typeof raw !== "string" ||
         !/^\d+$/.test(raw)
     ) {
-
         throw new Error(
             `${key} must be an integer.`
         );
-
     }
 
     const value = Number(raw);
@@ -81,15 +79,12 @@ function readInteger(
         value < minimum ||
         value > maximum
     ) {
-
         throw new Error(
             `${key} must be between ${minimum} and ${maximum}.`
         );
-
     }
 
     return value;
-
 }
 
 
@@ -160,15 +155,12 @@ function loadWebhookWorkerConfig(env) {
         config.baseDelaySeconds >
         config.maxDelaySeconds
     ) {
-
         throw new Error(
             "Webhook base retry delay exceeds maximum retry delay."
         );
-
     }
 
     return Object.freeze(config);
-
 }
 
 
@@ -192,9 +184,6 @@ function loadRecoveryWorkerConfig(env) {
     );
 
     const options = validateRecoveryOptions({
-
-        // Runtime workers acquire one claim
-        // at a time.
 
         batchSize: 1,
 
@@ -265,7 +254,6 @@ function loadRecoveryWorkerConfig(env) {
         options
 
     });
-
 }
 
 
@@ -307,7 +295,6 @@ function loadReconciliationWorkerConfig(env) {
         )
 
     });
-
 }
 
 
@@ -341,12 +328,141 @@ function loadReservationExpiryWorkerConfig(env) {
         )
 
     });
-
 }
 
 
 // ==================================================
-// 7. BUILD COMPLETE RUNTIME CONFIGURATION
+// 7. ADMINISTRATIVE AUDIT RECOVERY CONFIGURATION
+// ==================================================
+
+function loadAdminAuditRecoveryWorkerConfig(env) {
+
+    const enabled = readBoolean(
+
+        env,
+
+        "ADMIN_AUDIT_RECOVERY_WORKER_ENABLED"
+
+    );
+
+    const options = validateAuditRecoveryOptions({
+
+        // Runtime claims must be processed individually.
+
+        batchSize: 1,
+
+        workerIntervalMs: readInteger(
+
+            env,
+
+            "ADMIN_AUDIT_RECOVERY_WORKER_INTERVAL_MS",
+
+            10000,
+
+            1000,
+
+            3600000
+
+        ),
+
+        leaseSeconds: readInteger(
+
+            env,
+
+            "ADMIN_AUDIT_RECOVERY_LEASE_SECONDS",
+
+            120,
+
+            30,
+
+            900
+
+        ),
+
+        maxAttempts: readInteger(
+
+            env,
+
+            "ADMIN_AUDIT_RECOVERY_MAX_ATTEMPTS",
+
+            10,
+
+            1,
+
+            100
+
+        ),
+
+        baseRetrySeconds: readInteger(
+
+            env,
+
+            "ADMIN_AUDIT_RECOVERY_BASE_RETRY_SECONDS",
+
+            30,
+
+            1,
+
+            3600
+
+        ),
+
+        maxRetrySeconds: readInteger(
+
+            env,
+
+            "ADMIN_AUDIT_RECOVERY_MAX_RETRY_SECONDS",
+
+            3600,
+
+            1,
+
+            86400
+
+        ),
+
+        interruptionBatchSize: readInteger(
+
+            env,
+
+            "ADMIN_AUDIT_RECOVERY_INTERRUPTION_BATCH_SIZE",
+
+            20,
+
+            1,
+
+            100
+
+        ),
+
+        requestAgeSeconds: readInteger(
+
+            env,
+
+            "ADMIN_AUDIT_RECOVERY_REQUEST_AGE_SECONDS",
+
+            300,
+
+            60,
+
+            86400
+
+        )
+
+    });
+
+    return Object.freeze({
+
+        enabled,
+
+        options
+
+    });
+}
+
+
+// ==================================================
+// 8. BUILD COMPLETE RUNTIME CONFIGURATION
 // ==================================================
 
 function loadPaymentRuntimeConfig(
@@ -358,11 +474,9 @@ function loadPaymentRuntimeConfig(
         typeof env !== "object" ||
         Array.isArray(env)
     ) {
-
         throw new TypeError(
             "Invalid runtime environment."
         );
-
     }
 
 
@@ -371,18 +485,27 @@ function loadPaymentRuntimeConfig(
     // ==============================================
 
     const paymentV2Enabled = readBoolean(
+
         env,
+
         "PAYMENT_V2_ENABLED"
+
     );
 
     const webhookEnabled = readBoolean(
+
         env,
+
         "PAYMENT_WEBHOOK_ENABLED"
+
     );
 
     const adminPaymentApiEnabled = readBoolean(
+
         env,
+
         "ADMIN_PAYMENT_API_ENABLED"
+
     );
 
 
@@ -391,16 +514,24 @@ function loadPaymentRuntimeConfig(
     // ==============================================
 
     const webhookWorker =
+
         loadWebhookWorkerConfig(env);
 
     const recoveryWorker =
+
         loadRecoveryWorkerConfig(env);
 
     const reconciliationWorker =
+
         loadReconciliationWorkerConfig(env);
 
     const reservationExpiryWorker =
+
         loadReservationExpiryWorkerConfig(env);
+
+    const adminAuditRecoveryWorker =
+
+        loadAdminAuditRecoveryWorkerConfig(env);
 
 
     // ==============================================
@@ -408,42 +539,50 @@ function loadPaymentRuntimeConfig(
     // ==============================================
 
     if (
+
         !paymentV2Enabled &&
+
         (
+
             webhookEnabled ||
+
             adminPaymentApiEnabled ||
+
             webhookWorker.enabled ||
+
             recoveryWorker.enabled ||
+
             reconciliationWorker.enabled ||
-            reservationExpiryWorker.enabled
+
+            reservationExpiryWorker.enabled ||
+
+            adminAuditRecoveryWorker.enabled
+
         )
+
     ) {
 
         throw new Error(
-            "Payment runtime components require PAYMENT_V2_ENABLED=true."
-        );
 
+            "Payment runtime components require PAYMENT_V2_ENABLED=true."
+
+        );
     }
 
 
     // ==============================================
     // D. VALIDATE WEBHOOK SECRETS
     // ==============================================
-    //
-    // The HTTP endpoint authenticates incoming
-    // webhook requests.
-    //
-    // The background worker processes previously
-    // authenticated and durably registered events.
-    // ==============================================
 
     if (webhookEnabled) {
 
         validateSeparateSecrets(
-            env.RAZORPAY_KEY_SECRET,
-            env.RAZORPAY_WEBHOOK_SECRET
-        );
 
+            env.RAZORPAY_KEY_SECRET,
+
+            env.RAZORPAY_WEBHOOK_SECRET
+
+        );
     }
 
 
@@ -465,15 +604,16 @@ function loadPaymentRuntimeConfig(
 
         reconciliationWorker,
 
-        reservationExpiryWorker
+        reservationExpiryWorker,
+
+        adminAuditRecoveryWorker
 
     });
-
 }
 
 
 // ==================================================
-// 8. PUBLIC EXPORTS
+// 9. PUBLIC EXPORTS
 // ==================================================
 
 module.exports = {

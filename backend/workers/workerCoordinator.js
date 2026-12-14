@@ -26,6 +26,10 @@ const {
 } = require("./workerScheduler");
 
 const {
+    createAdminAuditRecoveryWorker
+} = require("./adminAuditRecoveryWorker");
+
+const {
     WORKER_LOCK_KEYS,
     withWorkerExecutionLock
 } = require("../utils/workerExecutionLock");
@@ -60,7 +64,9 @@ const WORKER_NAMES = Object.freeze({
 
     RECONCILIATION: "reconciliationWorker",
 
-    RESERVATION_EXPIRY: "reservationExpiryWorker"
+    RESERVATION_EXPIRY: "reservationExpiryWorker",
+
+    ADMIN_AUDIT_RECOVERY: "adminAuditRecoveryWorker"
 
 });
 
@@ -592,6 +598,32 @@ function createWorkerCoordinator({
 
     // ==============================================
     // G. STOP ACTIVE WORKERS INDEPENDENTLY
+    // ==============================================
+
+    // ==============================================
+    // INITIALIZE ADMINISTRATIVE AUDIT RECOVERY WORKER
+    // ==============================================
+
+    registerWorker(
+
+        WORKER_NAMES.ADMIN_AUDIT_RECOVERY,
+
+        () => createAdminAuditRecoveryWorker({
+
+            pool,
+
+            options:
+                config.adminAuditRecoveryWorker.options,
+
+            logger
+
+        })
+
+    );
+
+
+    // ==============================================
+    // DRAIN ACTIVE WORKERS
     // ==============================================
 
     async function drainActiveWorkers() {

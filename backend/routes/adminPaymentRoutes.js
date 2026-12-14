@@ -3,10 +3,12 @@
 
 // ==================================================
 // THE PLANT PARK
-// ADMIN PAYMENT MANAGEMENT ROUTES
+// DURABLE ADMIN PAYMENT MANAGEMENT ROUTES
 // ==================================================
 
 const express = require("express");
+
+const { rateLimit } = require("express-rate-limit");
 
 const adminAuthMiddleware =
     require("../middleware/adminAuthMiddleware");
@@ -23,24 +25,25 @@ const {
 } = require("../utils/paymentValidation");
 
 const {
+    validateAuditAttemptId,
+    validateOperationId,
+    isPlainObject,
+    normalizeAuditErrorCode
+} = require("../utils/adminAuditOperationState");
+
+const {
     getAdminPaymentService
 } = require("../services/adminPaymentService");
 
 const {
-    rateLimit
-} = require("express-rate-limit");
-
-const {
     getAdminPaymentReconciliationService
-} = require(
-    "../services/adminPaymentReconciliationService"
-);
+} = require("../services/adminPaymentReconciliationService");
 
 const router = express.Router();
 
 
 // ==================================================
-// 1. AUTHENTICATION
+// 1. AUTHENTICATION AND CACHE PROTECTION
 // ==================================================
 
 router.use((req, res, next) => {
@@ -48,27 +51,29 @@ router.use((req, res, next) => {
     res.set("Cache-Control", "no-store");
 
     next();
-
 });
 
 router.use(adminAuthMiddleware);
 
 
 // ==================================================
-// 2. PAYMENT VIEW PERMISSION
+// 2. ADMINISTRATIVE PERMISSIONS
 // ==================================================
 
-const requirePaymentView = requireAdminPermission(
+const requirePaymentView =
+    requireAdminPermission(
+        ADMIN_PERMISSIONS.VIEW_PAYMENTS
+    );
 
-    ADMIN_PERMISSIONS.VIEW_PAYMENTS
-
-);
 const requirePaymentReconciliation =
     requireAdminPermission(
-
         ADMIN_PERMISSIONS.RECONCILE_PAYMENTS
-
     );
+
+
+// ==================================================
+// 3. RATE LIMITING
+// ==================================================
 
 const adminReconciliationLimiter = rateLimit({
 
@@ -89,13 +94,101 @@ const adminReconciliationLimiter = rateLimit({
 
         message:
             "Too many reconciliation requests."
-
     }
-
 });
 
+const adminOperationInspectionLimiter = rateLimit({
+
+    windowMs: 60_000,
+
+    limit: 60,
+
+    standardHeaders: "draft-7",
+
+    legacyHeaders: false,
+
+    keyGenerator: req =>
+        `admin:${req.admin.id}`,
+
+    message: {
+
+        success: false,
+
+        message:
+            "Too many operation inspection requests."
+    }
+});
+
+
 // ==================================================
-// 3. COMMON REQUEST HANDLER
+// 4. SAFE ERROR HANDLING
+// ==================================================
+
+function sendError(
+    res,
+    error,
+    operationId = null
+) {
+
+    const knownError =
+        error instanceof PaymentError;
+
+    const status =
+
+        knownError &&
+
+        [400, 403, 404, 409, 429, 503]
+            .includes(error.status)
+
+            ? error.status
+
+            : 503;
+
+    const messages = {
+
+        400: "Invalid payment management request.",
+
+        403: "Payment management access denied.",
+
+        404: "Requested payment resource not found.",
+
+        409: "Payment operation conflicts with existing state.",
+
+        429: "Too many payment management requests.",
+
+        503: "Payment management service unavailable."
+    };
+
+    if (status === 503) {
+
+        console.error(
+
+            "Admin payment request failed:",
+
+            normalizeAuditErrorCode(
+
+                error?.code,
+
+                "ADMIN_PAYMENT_REQUEST_FAILED"
+            )
+        );
+    }
+
+    return res.status(status).json({
+
+        success: false,
+
+        message: messages[status],
+
+        ...(operationId !== null
+            ? { operationId }
+            : {})
+    });
+}
+
+
+// ==================================================
+// 5. COMMON READ REQUEST HANDLER
 // ==================================================
 
 function handleRequest(operation) {
@@ -115,55 +208,18 @@ function handleRequest(operation) {
                 success: true,
 
                 data: result
-
             });
 
         } catch (error) {
 
-            if (
-
-                error instanceof PaymentError &&
-
-                [400, 404].includes(error.status)
-
-            ) {
-
-                return res.status(error.status).json({
-
-                    success: false,
-
-                    message: error.message
-
-                });
-
-            }
-
-            console.error(
-
-                "Admin payment request failed:",
-
-                error.code || error.name
-
-            );
-
-            return res.status(503).json({
-
-                success: false,
-
-                message:
-                    "Payment management service unavailable."
-
-            });
-
+            return sendError(res, error);
         }
-
     };
-
 }
 
 
 // ==================================================
-// 4. PAYMENT OVERVIEW
+// 6. PAYMENT OVERVIEW
 // ==================================================
 
 router.get(
@@ -173,16 +229,13 @@ router.get(
     requirePaymentView,
 
     handleRequest(
-
         service => service.getOverview()
-
     )
-
 );
 
 
 // ==================================================
-// 5. PAYMENT ATTEMPTS
+// 7. PAYMENT ATTEMPTS
 // ==================================================
 
 router.get(
@@ -192,18 +245,10 @@ router.get(
     requirePaymentView,
 
     handleRequest(
-
         (service, req) =>
             service.listAttempts(req.query)
-
     )
-
 );
-
-
-// ==================================================
-// 6. INDIVIDUAL PAYMENT ATTEMPT
-// ==================================================
 
 router.get(
 
@@ -212,19 +257,16 @@ router.get(
     requirePaymentView,
 
     handleRequest(
-
         (service, req) =>
             service.getAttempt(
                 req.params.attemptId
             )
-
     )
-
 );
 
 
 // ==================================================
-// 7. PAYMENT TRANSACTIONS
+// 8. PAYMENT TRANSACTIONS
 // ==================================================
 
 router.get(
@@ -234,17 +276,14 @@ router.get(
     requirePaymentView,
 
     handleRequest(
-
         (service, req) =>
             service.listTransactions(req.query)
-
     )
-
 );
 
 
 // ==================================================
-// 8. WEBHOOK EVENTS
+// 9. WEBHOOK EVENTS
 // ==================================================
 
 router.get(
@@ -254,21 +293,289 @@ router.get(
     requirePaymentView,
 
     handleRequest(
-
         (service, req) =>
             service.listWebhookEvents(req.query)
-
     )
-
 );
 
 
 // ==================================================
-// 9. EXPORT ROUTER
+// 10. VALIDATE RECONCILIATION REQUEST
 // ==================================================
 
+function validateReconciliationRequest(req) {
+
+    // Only the operation UUID is accepted
+    // from the request body.
+    //
+    // Administrator identity originates
+    // from authenticated middleware.
+
+    if (
+
+        !isPlainObject(req.body) ||
+
+        Object.keys(req.body).length !== 1 ||
+
+        !Object.hasOwn(req.body, "operationId") ||
+
+        Object.keys(req.query ?? {}).length !== 0
+
+    ) {
+
+        throw new PaymentError(
+
+            "INVALID_ADMIN_RECONCILIATION_REQUEST",
+
+            "A valid operation ID is required.",
+
+            400
+        );
+    }
+
+    return Object.freeze({
+
+        attemptId:
+            validateAuditAttemptId(
+                req.params.attemptId
+            ),
+
+        operationId:
+            validateOperationId(
+                req.body.operationId
+            )
+    });
+}
+
+
 // ==================================================
-// ADMIN PAYMENT RECONCILIATION
+// 11. VALIDATE INSPECTION REQUEST
+// ==================================================
+
+function validateInspectionRequest(req) {
+
+    if (
+
+        Object.keys(req.query ?? {}).length !== 0
+
+    ) {
+
+        throw new PaymentError(
+
+            "INVALID_ADMIN_OPERATION_INSPECTION",
+
+            "Unexpected inspection parameters.",
+
+            400
+        );
+    }
+
+    return Object.freeze({
+
+        attemptId:
+            validateAuditAttemptId(
+                req.params.attemptId
+            ),
+
+        operationId:
+            validateOperationId(
+                req.params.operationId
+            )
+    });
+}
+
+
+// ==================================================
+// 12. RECONCILIATION HTTP STATUS MAPPING
+// ==================================================
+
+function getReconciliationHttpStatus(result) {
+
+    switch (result.outcome) {
+
+        case "linked":
+
+        case "already_processed":
+
+        case "not_found":
+
+        case "search_incomplete":
+
+            return result.requiresReview
+                ? 409
+                : 200;
+
+
+        case "in_progress":
+
+            return 202;
+
+
+        case "ambiguous":
+
+        case "conflict":
+
+        case "outcome_unknown":
+
+            return 409;
+
+
+        case "failed":
+
+            return result.errorCode ===
+                "ADMIN_RECONCILIATION_FORBIDDEN"
+
+                ? 403
+
+                : 409;
+
+
+        case "inspection_required":
+
+            return 503;
+
+
+        default:
+
+            throw new PaymentError(
+
+                "INVALID_ADMIN_RECONCILIATION_OUTCOME",
+
+                "Invalid reconciliation outcome.",
+
+                503
+            );
+    }
+}
+
+
+// ==================================================
+// 13. SAFE RESPONSE SERIALIZATION
+// ==================================================
+
+function serializeOperationResult(
+    result,
+    expected
+) {
+
+    if (
+
+        !isPlainObject(result) ||
+
+        result.operationId !== expected.operationId ||
+
+        result.attemptId !== expected.attemptId
+
+    ) {
+
+        throw new PaymentError(
+
+            "ADMIN_OPERATION_RESPONSE_MISMATCH",
+
+            "Administrative operation requires inspection.",
+
+            503
+        );
+    }
+
+    getReconciliationHttpStatus(result);
+
+    // Explicit public response allowlist.
+    //
+    // Execution tokens, recovery claim tokens
+    // and raw provider payloads are excluded.
+
+    return Object.freeze({
+
+        operationId:
+            result.operationId,
+
+        attemptId:
+            result.attemptId,
+
+        orderId:
+            result.orderId,
+
+        operationStatus:
+            result.operationStatus ?? null,
+
+        outcome:
+            result.outcome,
+
+        state:
+            result.state ?? null,
+
+        financialMutation:
+            typeof result.financialMutation === "boolean"
+
+                ? result.financialMutation
+
+                : null,
+
+        requiresReview:
+            result.requiresReview === true,
+
+        auditStatus:
+            result.auditStatus ?? null,
+
+        auditRecorded:
+            result.auditStatus === "recorded" &&
+
+            result.auditRecorded === true,
+
+        replayed:
+            result.replayed === true,
+
+        errorCode:
+            result.errorCode == null
+
+                ? null
+
+                : normalizeAuditErrorCode(
+                    result.errorCode
+                )
+    });
+}
+
+
+// ==================================================
+// 14. AUDIT DELIVERY WARNING
+// ==================================================
+
+function getAuditWarning(result) {
+
+    if (result.auditRecorded) {
+
+        return null;
+    }
+
+    if (result.auditStatus === "review_required") {
+
+        return "Administrative audit requires manual review.";
+    }
+
+    if (result.auditStatus === "retry_required") {
+
+        return "Administrative audit delivery is awaiting retry.";
+    }
+
+    if (
+
+        result.auditStatus === "pending" ||
+
+        result.auditStatus === "processing"
+
+    ) {
+
+        return "Administrative audit delivery is pending.";
+    }
+
+    return "Administrative audit status requires inspection.";
+}
+
+
+// ==================================================
+// 15. ADMINISTRATIVE PAYMENT RECONCILIATION
 // ==================================================
 
 router.post(
@@ -283,28 +590,15 @@ router.post(
 
     async (req, res) => {
 
+        let operationId = null;
+
         try {
 
-            if (
-                req.body !== undefined &&
-                (
-                    req.body === null ||
-                    typeof req.body !== "object" ||
-                    Array.isArray(req.body) ||
-                    Object.keys(req.body).length !== 0
-                )
-            ) {
+            const input =
+                validateReconciliationRequest(req);
 
-                return res.status(400).json({
-
-                    success: false,
-
-                    message:
-                        "Request body must be empty."
-
-                });
-
-            }
+            operationId =
+                input.operationId;
 
             const service =
                 getAdminPaymentReconciliationService();
@@ -312,113 +606,176 @@ router.post(
             const result =
                 await service.reconcile({
 
-                    adminId: req.admin.id,
+                    adminId:
+                        req.admin.id,
 
                     attemptId:
-                        req.params.attemptId,
+                        input.attemptId,
 
-                    ipAddress: req.ip ?? null,
+                    operationId:
+                        input.operationId,
+
+                    ipAddress:
+                        req.ip ?? null,
 
                     userAgent:
-                        req.get("user-agent")
-                            ?.slice(0, 512) ?? null
-
+                        req.get("user-agent") ?? null
                 });
 
-            let status;
+            const data =
+                serializeOperationResult(
 
-            switch (result.outcome) {
+                    result,
 
-                case "linked":
+                    input
+                );
 
-                    status =
-                        result.requiresReview
-                            ? 409
-                            : 200;
+            const status =
+                getReconciliationHttpStatus(data);
 
-                    break;
+            const warning =
+                getAuditWarning(data);
 
-                case "already_processed":
+            const inspectionPath =
 
-                    status = 200;
+                `/api/admin/payments/attempts/` +
 
-                    break;
+                `${data.attemptId}/reconcile/` +
 
-                case "not_found":
+                data.operationId;
 
-                case "search_incomplete":
+            if (status === 202) {
 
-                    status = 202;
+                res.set(
 
-                    break;
+                    "Location",
 
-                case "ambiguous":
+                    inspectionPath
+                );
 
-                case "conflict":
+                res.set(
 
-                    status = 409;
+                    "Retry-After",
 
-                    break;
-
-                default:
-
-                    status = 503;
-
+                    "5"
+                );
             }
 
             return res.status(status).json({
 
-                success: status === 200,
+                success:
+                    status === 200 ||
+                    status === 202,
 
-                data: result,
+                data,
 
-                ...(!result.auditRecorded
-                    ? {
-                        warning:
-                            "Result audit requires review."
-                    }
+                inspectionPath,
+
+                ...(warning !== null
+                    ? { warning }
                     : {})
-
             });
 
         } catch (error) {
 
-            const knownError =
-                error instanceof PaymentError;
+            return sendError(
 
-            const status =
+                res,
 
-                knownError &&
-                [400, 403, 404, 409, 429, 503]
-                    .includes(error.status)
+                error,
 
-                    ? error.status
-
-                    : 503;
-
-            console.error(
-
-                "Admin reconciliation failed:",
-
-                knownError
-                    ? error.code
-                    : "UNEXPECTED_ERROR"
-
+                operationId
             );
+        }
+    }
+);
 
-            return res.status(status).json({
 
-                success: false,
+// ==================================================
+// 16. ADMINISTRATIVE OPERATION INSPECTION
+// ==================================================
 
-                message:
-                    "Unable to complete reconciliation."
+router.get(
 
+    "/attempts/:attemptId/reconcile/:operationId",
+
+    requirePaymentView,
+
+    requirePaymentReconciliation,
+
+    adminOperationInspectionLimiter,
+
+    async (req, res) => {
+
+        let operationId = null;
+
+        try {
+
+            const input =
+                validateInspectionRequest(req);
+
+            operationId =
+                input.operationId;
+
+            const service =
+                getAdminPaymentReconciliationService();
+
+            const result =
+                await service.inspectOperation({
+
+                    adminId:
+                        req.admin.id,
+
+                    attemptId:
+                        input.attemptId,
+
+                    operationId:
+                        input.operationId
+                });
+
+            const data =
+                serializeOperationResult(
+
+                    result,
+
+                    input
+                );
+
+            const warning =
+                getAuditWarning(data);
+
+            // HTTP 200 means successful inspection.
+            // It does not mean payment reconciliation
+            // or financial mutation succeeded.
+
+            return res.status(200).json({
+
+                success: true,
+
+                data,
+
+                ...(warning !== null
+                    ? { warning }
+                    : {})
             });
 
+        } catch (error) {
+
+            return sendError(
+
+                res,
+
+                error,
+
+                operationId
+            );
         }
-
     }
-
 );
+
+
+// ==================================================
+// 17. PUBLIC ROUTER EXPORT
+// ==================================================
 
 module.exports = router;

@@ -13,8 +13,13 @@ const {
 
 const {
     PaymentError,
-    validateCustomerId
+    validateCustomerId,
+    validateOrderId
 } = require("../utils/paymentValidation");
+
+const {
+    validateAttemptId
+} = require("../utils/paymentAttempts");
 
 const {
     createPaymentCreationService
@@ -31,6 +36,10 @@ const {
 const {
     createRazorpayReconciliationAdapter
 } = require("../utils/razorpayReconciliationAdapter");
+
+const {
+    assertContextTarget
+} = require("../utils/adminReconciliationContext");
 
 const {
     createPaymentFulfillmentService
@@ -55,17 +64,11 @@ function validateDependencies(
     ) {
 
         throw new PaymentError(
-
             "INVALID_PAYMENT_SERVICE_CONFIG",
-
             "Payment service is unavailable.",
-
             500
-
         );
-
     }
-
 }
 
 
@@ -90,11 +93,8 @@ function createPaymentService({
 } = {}) {
 
     validateDependencies(
-
         pool,
-
         providerClient
-
     );
 
 
@@ -111,7 +111,6 @@ function createPaymentService({
 
             adapterOptions:
                 creationAdapterOptions
-
         });
 
 
@@ -130,7 +129,6 @@ function createPaymentService({
 
             adapterOptions:
                 verificationAdapterOptions
-
         });
 
 
@@ -144,7 +142,6 @@ function createPaymentService({
             providerClient,
 
             reconciliationAdapterOptions
-
         );
 
 
@@ -159,7 +156,6 @@ function createPaymentService({
 
             adapter:
                 reconciliationAdapter
-
         });
 
 
@@ -171,7 +167,6 @@ function createPaymentService({
         createPaymentFulfillmentService({
 
             pool
-
         });
 
 
@@ -180,29 +175,18 @@ function createPaymentService({
     // ==============================================
 
     async function verifyAndFulfillPayment(
-
         customerId,
-
         body
-
     ) {
 
-        // STEP A:
         // Validate authenticated customer identity.
-        //
-        // The customer ID must originate from
-        // authenticated middleware, not request.body.
 
         customerId =
             validateCustomerId(customerId);
 
 
-        // STEP B:
         // Verify ownership, checkout signature
         // and authoritative provider evidence.
-        //
-        // This operation also records the verified
-        // financial evidence in the payment ledger.
 
         const verification =
             await verificationService.verifyPayment(
@@ -210,16 +194,11 @@ function createPaymentService({
                 customerId,
 
                 body
-
             );
 
 
-        // STEP C:
-        // Resolve the verified payment through
-        // the shared fulfillment service.
-        //
-        // Never pass the original HTTP request body
-        // directly into the fulfillment service.
+        // Resolve verified financial evidence
+        // through the shared fulfillment service.
 
         const fulfillment =
             await fulfillmentService.resolvePayment(
@@ -227,26 +206,142 @@ function createPaymentService({
                 customerId,
 
                 verification
-
             );
 
 
-        // STEP D:
         // Return the internal unified outcome.
-        //
-        // Public HTTP routes must explicitly
-        // serialize this result before returning it
-        // to the customer.
+        // HTTP routes must explicitly serialize it.
 
         return assertPaymentOutcomeConsistency(
             fulfillment
         );
-
     }
 
 
     // ==============================================
-    // 4. PUBLIC SERVICE INTERFACE
+    // 4. CUSTOMER AND WORKER RECONCILIATION
+    // ==============================================
+
+    async function reconcileAttempt(
+        customerId,
+        orderId,
+        attemptId,
+        ...unexpectedArguments
+    ) {
+
+        // Ordinary reconciliation must not accept
+        // administrative execution contexts.
+
+        if (unexpectedArguments.length !== 0) {
+
+            throw new PaymentError(
+                "INVALID_RECONCILIATION_ARGUMENTS",
+                "Invalid payment reconciliation request.",
+                400
+            );
+        }
+
+
+        customerId = validateCustomerId(
+            customerId
+        );
+
+        orderId = validateOrderId(
+            orderId
+        );
+
+        attemptId = validateAttemptId(
+            attemptId
+        );
+
+
+        // Explicitly use the ordinary
+        // reconciliation interface.
+
+        return reconciliationService.reconcileAttempt(
+
+            customerId,
+
+            orderId,
+
+            attemptId
+        );
+    }
+
+
+    // ==============================================
+    // 5. ADMINISTRATIVE PAYMENT RECONCILIATION
+    // ==============================================
+
+    async function reconcileAdminAttempt(
+        customerId,
+        orderId,
+        attemptId,
+        adminContext
+    ) {
+
+        // STEP A:
+        // Validate the trusted payment target.
+
+        customerId = validateCustomerId(
+            customerId
+        );
+
+        orderId = validateOrderId(
+            orderId
+        );
+
+        attemptId = validateAttemptId(
+            attemptId
+        );
+
+
+        // STEP B:
+        // Require a registered internal
+        // administrative execution context.
+        //
+        // The context must originate from
+        // a durable execution claim.
+        //
+        // Never construct it from an HTTP body.
+
+        const trustedContext =
+            assertContextTarget(
+
+                adminContext,
+
+                orderId,
+
+                attemptId
+            );
+
+
+        // STEP C:
+        // Delegate to the fenced reconciliation
+        // implementation.
+        //
+        // Database-backed execution validation
+        // occurs inside the reconciliation and
+        // payment attempt transactions.
+        //
+        // Financial mutation and administrative
+        // outcome persistence share a transaction.
+
+        return reconciliationService.reconcileAttempt(
+
+            customerId,
+
+            orderId,
+
+            attemptId,
+
+            trustedContext
+        );
+    }
+
+
+    // ==============================================
+    // 6. PUBLIC SERVICE INTERFACE
     // ==============================================
 
     return Object.freeze({
@@ -258,30 +353,35 @@ function createPaymentService({
 
 
         // Existing verification-only operation.
-        // Preserved for backward compatibility.
 
         verifyPayment:
             verificationService.verifyPayment,
 
 
-        // New customer verification and fulfillment
-        // coordination operation.
+        // Shared customer verification
+        // and fulfillment operation.
 
         verifyAndFulfillPayment,
 
 
-        // Existing payment reconciliation operation.
+        // Ordinary customer and worker
+        // reconciliation operation.
 
-        reconcileAttempt:
-            reconciliationService.reconcileAttempt
+        reconcileAttempt,
 
+
+        // Internal administrative reconciliation.
+        //
+        // Requires a trusted execution context.
+        // Not a directly exposed HTTP operation.
+
+        reconcileAdminAttempt
     });
-
 }
 
 
 // ==================================================
-// 5. RUNTIME SERVICE INITIALIZATION
+// 7. RUNTIME SERVICE INITIALIZATION
 // ==================================================
 
 let paymentServiceInstance = null;
@@ -292,7 +392,6 @@ function getPaymentService() {
     if (paymentServiceInstance !== null) {
 
         return paymentServiceInstance;
-
     }
 
 
@@ -313,17 +412,15 @@ function getPaymentService() {
 
             apiSecret:
                 process.env.RAZORPAY_KEY_SECRET
-
         });
 
 
     return paymentServiceInstance;
-
 }
 
 
 // ==================================================
-// 6. PUBLIC EXPORTS
+// 8. PUBLIC EXPORTS
 // ==================================================
 
 module.exports = {
@@ -331,5 +428,4 @@ module.exports = {
     createPaymentService,
 
     getPaymentService
-
 };

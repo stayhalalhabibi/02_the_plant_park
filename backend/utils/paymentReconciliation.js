@@ -14,6 +14,7 @@ const {
     validateAttemptId,
     lockPaymentAttempt,
     assertAttemptMatchesOrder,
+    assertReconciliationSnapshot,
     linkProviderOrder
 } = require("./paymentAttempts");
 
@@ -29,6 +30,20 @@ const {
 const {
     buildReconciliationContext
 } = require("./razorpayReconciliationAdapter");
+
+const {
+    validateOptionalContext,
+    lockAdminReconciliationContext,
+    buildNonMatchOutcome,
+    persistAdminOutcomeInTransaction,
+    persistAlreadyProcessedInTransaction
+} = require("./adminReconciliationContext");
+
+
+// ==================================================
+// THE PLANT PARK
+// PAYMENT RECONCILIATION SERVICE
+// ==================================================
 
 
 // ==================================================
@@ -88,19 +103,124 @@ function validateDependencies(pool, adapter) {
 
 
 // ==================================================
-// 4. LOAD TRUSTED PAYMENT ATTEMPT SNAPSHOT
+// 4. CHECK WHETHER ATTEMPT IS ALREADY PROCESSED
+// ==================================================
+
+function isAlreadyProcessed(attempt) {
+
+    return (
+        !UNRESOLVED_STATES.includes(
+            attempt.state
+        ) ||
+
+        attempt.razorpay_order_id !== null
+    );
+}
+
+
+// ==================================================
+// 5. SERIALIZE ALREADY-PROCESSED ATTEMPT
+// ==================================================
+
+function serializeAlreadyProcessed(attempt) {
+
+    return Object.freeze({
+
+        outcome: "already_processed",
+
+        attemptId: validateAttemptId(
+            attempt.id
+        ),
+
+        state: attempt.state,
+
+        requiresReview:
+            attempt.state === "review_required"
+    });
+}
+
+
+// ==================================================
+// 6. SERIALIZE NON-MATCH RESULT
+// ==================================================
+
+function serializeNonMatch(observation) {
+
+    if (
+        !isPlainObject(observation) ||
+
+        !NON_MATCH_OUTCOMES.includes(
+            observation.outcome
+        ) ||
+
+        Object.hasOwn(observation, "order")
+    ) {
+
+        throw reconciliationError();
+    }
+
+    return Object.freeze({
+
+        outcome: observation.outcome,
+
+        attemptId: validateAttemptId(
+            observation.attemptId
+        ),
+
+        requiresReview: [
+            "ambiguous",
+            "conflict"
+        ].includes(
+            observation.outcome
+        )
+    });
+}
+
+
+// ==================================================
+// 7. LOAD TRUSTED PAYMENT ATTEMPT SNAPSHOT
 // ==================================================
 
 async function loadAttemptSnapshot(
     pool,
     customerId,
     orderId,
-    attemptId
+    attemptId,
+    adminContext = undefined
 ) {
+
+    customerId = validateCustomerId(
+        customerId
+    );
+
+    orderId = validateOrderId(
+        orderId
+    );
+
+    attemptId = validateAttemptId(
+        attemptId
+    );
+
+    adminContext = validateOptionalContext(
+        adminContext,
+        orderId,
+        attemptId
+    );
 
     return runTransaction(pool, async client => {
 
-        // Always acquire the order lock first.
+        // Administrative lock must precede
+        // all financial row locks.
+
+        await lockAdminReconciliationContext(
+            client,
+            adminContext,
+            orderId,
+            attemptId
+        );
+
+        // Lock order:
+        // administrative operation -> order -> attempt.
 
         const order = await lockOrder(
             client,
@@ -125,22 +245,21 @@ async function loadAttemptSnapshot(
 
         // Do not rediscover already processed attempts.
 
-        if (
-            !UNRESOLVED_STATES.includes(
-                attempt.state
-            ) ||
+        if (isAlreadyProcessed(attempt)) {
 
-            attempt.razorpay_order_id !== null
-        ) {
+            const result =
+                serializeAlreadyProcessed(attempt);
 
-            return Object.freeze({
+            // Record the non-mutating outcome
+            // while the payment attempt is locked.
 
-                outcome: "already_processed",
+            await persistAlreadyProcessedInTransaction(
+                client,
+                adminContext,
+                attempt
+            );
 
-                attemptId,
-
-                state: attempt.state
-            });
+            return result;
         }
 
         // Create a trusted immutable snapshot.
@@ -177,7 +296,7 @@ async function loadAttemptSnapshot(
 
 
 // ==================================================
-// 5. VALIDATE PROVIDER OBSERVATION
+// 8. VALIDATE PROVIDER OBSERVATION
 // ==================================================
 
 function validateObservation(
@@ -284,7 +403,152 @@ function validateObservation(
 
 
 // ==================================================
-// 6. SERIALIZE VERIFIED LINKED ATTEMPT
+// 9. FINALIZE NON-MATCH OBSERVATION
+// ==================================================
+
+async function finalizeNonMatchObservation(
+    pool,
+    customerId,
+    orderId,
+    attemptId,
+    snapshot,
+    observation,
+    adminContext = undefined
+) {
+
+    customerId = validateCustomerId(
+        customerId
+    );
+
+    orderId = validateOrderId(
+        orderId
+    );
+
+    attemptId = validateAttemptId(
+        attemptId
+    );
+
+    adminContext = validateOptionalContext(
+        adminContext,
+        orderId,
+        attemptId
+    );
+
+    if (
+        !isPlainObject(snapshot) ||
+
+        snapshot.id !== attemptId
+    ) {
+
+        throw reconciliationError();
+    }
+
+    const verified = validateObservation(
+        observation,
+        snapshot
+    );
+
+    if (
+        !NON_MATCH_OUTCOMES.includes(
+            verified.outcome
+        )
+    ) {
+
+        throw reconciliationError();
+    }
+
+    const result = serializeNonMatch(
+        verified
+    );
+
+    // Preserve the original customer and
+    // background reconciliation behavior.
+
+    if (adminContext === undefined) {
+
+        return result;
+    }
+
+    // Administrative outcomes must be recorded
+    // against the current locked database state.
+
+    return runTransaction(pool, async client => {
+
+        await lockAdminReconciliationContext(
+            client,
+            adminContext,
+            orderId,
+            attemptId
+        );
+
+        const order = await lockOrder(
+            client,
+            customerId,
+            orderId
+        );
+
+        const attempt = await lockPaymentAttempt(
+            client,
+            orderId,
+            attemptId
+        );
+
+        const amount = rupeesToPaise(
+            order.total_amount
+        );
+
+        assertAttemptMatchesOrder(
+            attempt,
+            amount
+        );
+
+        // Validate the original immutable snapshot.
+
+        assertReconciliationSnapshot(
+            attempt,
+            snapshot
+        );
+
+        // Another worker may have resolved the
+        // attempt during external provider discovery.
+
+        if (isAlreadyProcessed(attempt)) {
+
+            const processed =
+                serializeAlreadyProcessed(attempt);
+
+            await persistAlreadyProcessedInTransaction(
+                client,
+                adminContext,
+                attempt
+            );
+
+            return processed;
+        }
+
+        // The attempt is still unresolved.
+        // Record the verified provider observation.
+
+        const evidence = buildNonMatchOutcome(
+            adminContext,
+            verified
+        );
+
+        await persistAdminOutcomeInTransaction(
+            client,
+            adminContext,
+            orderId,
+            attemptId,
+            evidence
+        );
+
+        return result;
+    });
+}
+
+
+// ==================================================
+// 10. SERIALIZE VERIFIED LINKED ATTEMPT
 // ==================================================
 
 function serializeLinkedAttempt(
@@ -332,7 +596,7 @@ function serializeLinkedAttempt(
 
 
 // ==================================================
-// 7. CREATE PAYMENT RECONCILIATION SERVICE
+// 11. CREATE PAYMENT RECONCILIATION SERVICE
 // ==================================================
 
 function createPaymentReconciliationService({
@@ -346,7 +610,8 @@ function createPaymentReconciliationService({
     async function reconcileAttempt(
         customerId,
         orderId,
-        attemptId
+        attemptId,
+        adminContext = undefined
     ) {
 
         // A. Validate all identifiers.
@@ -363,6 +628,12 @@ function createPaymentReconciliationService({
             attemptId
         );
 
+        adminContext = validateOptionalContext(
+            adminContext,
+            orderId,
+            attemptId
+        );
+
 
         // B. Load trusted database snapshot.
 
@@ -370,7 +641,8 @@ function createPaymentReconciliationService({
             pool,
             customerId,
             orderId,
-            attemptId
+            attemptId,
+            adminContext
         );
 
         if (prepared.outcome !== "ready") {
@@ -403,24 +675,24 @@ function createPaymentReconciliationService({
 
         if (verified.outcome !== "matched") {
 
-            return Object.freeze({
-
-                outcome: verified.outcome,
-
+            return finalizeNonMatchObservation(
+                pool,
+                customerId,
+                orderId,
                 attemptId,
-
-                requiresReview: [
-                    "ambiguous",
-                    "conflict"
-                ].includes(
-                    verified.outcome
-                )
-            });
+                snapshot,
+                verified,
+                adminContext
+            );
         }
 
 
         // F. Reacquire database locks and validate
         // the original snapshot before linking.
+        //
+        // linkProviderOrder is responsible for
+        // atomic financial mutation and durable
+        // administrative outcome persistence.
 
         const linked = await linkProviderOrder(
 
@@ -434,11 +706,16 @@ function createPaymentReconciliationService({
 
             verified.order,
 
-            snapshot
+            snapshot,
+
+            adminContext
         );
 
 
         // G. Return sanitized reconciliation result.
+        //
+        // No execution token or administrative
+        // context is exposed in this response.
 
         return serializeLinkedAttempt(
 
@@ -459,7 +736,7 @@ function createPaymentReconciliationService({
 
 
 // ==================================================
-// 8. PUBLIC EXPORTS
+// 12. PUBLIC EXPORTS
 // ==================================================
 
 module.exports = {
@@ -472,9 +749,17 @@ module.exports = {
 
     validateDependencies,
 
+    isAlreadyProcessed,
+
+    serializeAlreadyProcessed,
+
+    serializeNonMatch,
+
     loadAttemptSnapshot,
 
     validateObservation,
+
+    finalizeNonMatchObservation,
 
     serializeLinkedAttempt,
 

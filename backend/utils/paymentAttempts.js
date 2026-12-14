@@ -20,6 +20,12 @@ const {
     lockOrder
 } = require("./orderLifecycle");
 
+const {
+    validateOptionalContext,
+    lockAdminReconciliationContext,
+    persistLinkedOutcomeInTransaction
+} = require("./adminReconciliationContext");
+
 
 // ==================================================
 // 1. PAYMENT ATTEMPT IDENTIFIER
@@ -399,7 +405,8 @@ async function linkProviderOrder(
     orderId,
     attemptId,
     providerResponse,
-    expectedSnapshot = undefined
+    expectedSnapshot = undefined,
+    adminContext = undefined
 ) {
     customerId = validateCustomerId(customerId);
     orderId = validateOrderId(orderId);
@@ -408,9 +415,37 @@ async function linkProviderOrder(
     const isReconciliation =
         expectedSnapshot !== undefined;
 
+    adminContext = validateOptionalContext(
+        adminContext,
+        orderId,
+        attemptId
+    );
+
+    if (
+        adminContext !== undefined &&
+        !isReconciliation
+    ) {
+        throw new PaymentError(
+            "ADMIN_RECONCILIATION_SNAPSHOT_REQUIRED",
+            "Administrative reconciliation requires a snapshot.",
+            409
+        );
+    }
+
     return runTransaction(pool, async client => {
 
-        // 1. Acquire locks in the established order.
+        // 1. Lock the administrative execution fence
+        // before acquiring financial locks.
+
+        await lockAdminReconciliationContext(
+            client,
+            adminContext,
+            orderId,
+            attemptId
+        );
+
+        // Lock order:
+        // administrative operation -> order -> attempt.
 
         const order = await lockOrder(
             client,
@@ -468,6 +503,13 @@ async function linkProviderOrder(
             attempt.state === "review_required" &&
             attempt.razorpay_order_id === provider.id
         ) {
+            await persistLinkedOutcomeInTransaction(
+                client,
+                adminContext,
+                attempt,
+                false
+            );
+
             return attempt;
         }
 
@@ -541,6 +583,13 @@ async function linkProviderOrder(
             // no additional database write.
 
             if (canOpenCheckout) {
+                await persistLinkedOutcomeInTransaction(
+                    client,
+                    adminContext,
+                    attempt,
+                    false
+                );
+
                 return attempt;
             }
 
@@ -574,6 +623,13 @@ async function linkProviderOrder(
                     409
                 );
             }
+
+            await persistLinkedOutcomeInTransaction(
+                client,
+                adminContext,
+                result.rows[0],
+                true
+            );
 
             return result.rows[0];
         }
@@ -618,6 +674,13 @@ async function linkProviderOrder(
                 409
             );
         }
+
+        await persistLinkedOutcomeInTransaction(
+            client,
+            adminContext,
+            result.rows[0],
+            true
+        );
 
         return result.rows[0];
     });
