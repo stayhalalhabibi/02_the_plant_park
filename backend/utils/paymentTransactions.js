@@ -581,7 +581,6 @@ async function updatePaymentTransaction(
 // ==================================================
 // 11. UPDATE ATTEMPT WITHOUT DOWNGRADING FINAL STATE
 // ==================================================
-
 async function updateAttemptEvidence(
     client,
     attempt,
@@ -590,30 +589,63 @@ async function updateAttemptEvidence(
     reason
 ) {
 
-    if (
-        attempt.state === "completed" ||
-        attempt.state === "closed"
-    ) {
+    // Closed attempts remain immutable.
+
+    if (attempt.state === "closed") {
         return attempt.state;
     }
 
     let nextState = attempt.state;
+    let nextErrorCode = review ? reason : null;
 
-    if (review) {
+    // ==================================================
+    // F122: DURABLE POST-FULFILLMENT REVIEW
+    // ==================================================
 
-        nextState = "review_required";
+    if (attempt.state === "completed") {
 
-    } else if (
-        eligible &&
-        attempt.state === "awaiting_payment"
-    ) {
+        // Ordinary completed replays must not modify
+        // completed financial history.
 
-        nextState = "captured";
-    }
+        if (!review) {
+            return attempt.state;
+        }
 
-    if (nextState === attempt.state) {
+        // Preserve an existing persistent review marker.
 
-        return nextState;
+        if (
+            typeof attempt.last_error_code === "string" &&
+            attempt.last_error_code.startsWith(
+                "POST_FULFILLMENT_REVIEW_"
+            )
+        ) {
+            return attempt.state;
+        }
+
+        // Record the review requirement without
+        // changing the completed attempt state.
+
+        nextErrorCode =
+            "POST_FULFILLMENT_REVIEW_REQUIRED";
+
+    } else {
+
+        if (review) {
+
+            nextState = "review_required";
+
+        } else if (
+            eligible &&
+            attempt.state === "awaiting_payment"
+        ) {
+
+            nextState = "captured";
+        }
+
+        if (nextState === attempt.state) {
+
+            return nextState;
+        }
     }
 
     const result = await client.query(
@@ -628,7 +660,7 @@ async function updateAttemptEvidence(
         `,
         [
             nextState,
-            review ? reason : null,
+            nextErrorCode,
             attempt.id,
             attempt.state
         ]
@@ -645,8 +677,6 @@ async function updateAttemptEvidence(
 
     return result.rows[0].state;
 }
-
-
 // ==================================================
 // 12. RECORD VERIFIED PAYMENT EVIDENCE
 // ==================================================

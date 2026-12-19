@@ -200,6 +200,28 @@ function evaluateFinancialReplay({
 
     }
 
+    // ==================================================
+    // F122: DURABLE POST-FULFILLMENT REVIEW PROTECTION
+    // ==================================================
+
+    // Financial completion and financial review are
+    // independent concerns.
+
+    if (
+        attempt.state === "completed" &&
+        typeof attempt.last_error_code === "string" &&
+        attempt.last_error_code.startsWith(
+            "POST_FULFILLMENT_REVIEW_"
+        )
+    ) {
+
+        return buildResult(
+            REPLAY_OUTCOMES.REVIEW_REQUIRED,
+            "POST_FULFILLMENT_REVIEW_REQUIRED"
+        );
+
+    }
+
     // Partial completion evidence must never
     // authorize another fulfillment.
 

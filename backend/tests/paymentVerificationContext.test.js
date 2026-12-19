@@ -998,6 +998,8 @@ function databaseFixture(options = {}) {
 
     let releases = 0;
 
+    const releaseArguments = [];
+
     const client = {
 
         async query(sql, params = []) {
@@ -1019,7 +1021,7 @@ function databaseFixture(options = {}) {
                 return { rows: [] };
             }
 
-            if (/^COMMIT\b/i.test(normalized)) {
+                        if (/^COMMIT\b/i.test(normalized)) {
 
                 calls.push("COMMIT");
 
@@ -1029,7 +1031,11 @@ function databaseFixture(options = {}) {
                     );
                 }
 
-                return { rows: [] };
+                return {
+                    command: "COMMIT",
+                    rows: [],
+                    rowCount: null
+                };
             }
 
             if (/^ROLLBACK\b/i.test(normalized)) {
@@ -1104,9 +1110,11 @@ function databaseFixture(options = {}) {
             );
         },
 
-        release() {
+               release(discard = false) {
 
             releases++;
+
+            releaseArguments.push(discard);
 
             calls.push("RELEASE");
         }
@@ -1122,9 +1130,10 @@ function databaseFixture(options = {}) {
         }
     };
 
-    return {
+        return {
         pool,
         calls,
+        releaseArguments,
         releases: () => releases
     };
 }
@@ -1161,6 +1170,10 @@ test("Verify ownership before locking payment attempt", async () => {
     );
 
     assert.equal(f.releases(), 1);
+        assert.deepEqual(
+        f.releaseArguments,
+        [false]
+    );
 });
 
 test("Missing order blocks payment attempt lookup", async () => {
@@ -1272,7 +1285,6 @@ test("Database query failure releases connection", async () => {
     assert.equal(f.calls.includes("COMMIT"), false);
     assert.equal(f.releases(), 1);
 });
-
 test("Commit failure cannot return verified context", async () => {
 
     const f = databaseFixture({
@@ -1280,19 +1292,69 @@ test("Commit failure cannot return verified context", async () => {
     });
 
     await assert.rejects(
+
         () => preparePaymentVerification(
             f.pool,
             customerId,
             request,
             secret
-        )
+        ),
+
+        error => {
+
+            assert.equal(
+                error.name,
+                "UncertainCommitError"
+            );
+
+            assert.equal(
+                error.code,
+                "DATABASE_COMMIT_UNCERTAIN"
+            );
+
+            assert.equal(error.status, 503);
+
+            assert.equal(
+                error.commitOutcome,
+                "unknown"
+            );
+
+            assert.equal(
+                error.recoveryRequired,
+                true
+            );
+
+            assert.equal(
+                error.safeToRetryAutomatically,
+                false
+            );
+
+            assert.equal(
+                error.cause.message,
+                "Synthetic commit failure"
+            );
+
+            return true;
+        }
     );
 
-    assert.equal(f.calls.includes("COMMIT"), true);
+    assert.equal(
+        f.calls.includes("COMMIT"),
+        true
+    );
+
+    assert.equal(
+        f.calls.includes("ROLLBACK"),
+        false
+    );
+
     assert.equal(f.releases(), 1);
+
+    assert.deepEqual(
+        f.releaseArguments,
+        [true]
+    );
 });
-
-
 // ==================================================
 // 17. INVALID INPUT BEFORE DATABASE ACCESS
 // ==================================================
@@ -1358,3 +1420,119 @@ for (const scenario of [
         assert.equal(connections, 0);
     });
 }
+// ==================================================
+// 18. F122 POST-FULFILLMENT REVIEW MARKER
+// ==================================================
+
+for (const scenario of [
+    {
+        name: "F122-VC01: Load persistent review marker",
+        marker: "POST_FULFILLMENT_REVIEW_REQUIRED"
+    },
+    {
+        name: "F122-VC02: Preserve null review marker",
+        marker: null
+    },
+    {
+        name: "F122-VC03: Preserve unrelated error code",
+        marker: "SYNTHETIC_OTHER_ERROR"
+    }
+]) {
+
+    test(scenario.name, async () => {
+
+        const storedAttempt = Object.freeze({
+            ...attempt,
+            state: "completed",
+            last_error_code: scenario.marker
+        });
+
+        let calls = 0;
+
+        const client = {
+
+            async query(sql, params) {
+
+                calls++;
+
+                const normalized =
+                    sql.trim().replace(/\s+/g, " ");
+
+                // The marker must be explicitly selected.
+
+                assert.match(
+                    normalized,
+                    /SELECT\b[^;]*\blast_error_code\b[^;]*FROM public\.payment_attempts/i
+                );
+
+                // Preserve exact order identity.
+
+                assert.match(
+                    normalized,
+                    /WHERE order_id = \$1/i
+                );
+
+                // Preserve exact provider identity.
+
+                assert.match(
+                    normalized,
+                    /AND razorpay_order_id = \$2/i
+                );
+
+                // Preserve row locking.
+
+                assert.match(
+                    normalized,
+                    /FOR UPDATE/i
+                );
+
+                assert.deepEqual(
+                    params,
+                    [42, providerOrderId]
+                );
+
+                return {
+                    rows: [{ ...storedAttempt }]
+                };
+            }
+        };
+
+        const result =
+            await findVerificationAttempt(
+                client,
+                42,
+                providerOrderId
+            );
+
+        assert.equal(calls, 1);
+
+        assert.equal(result.id, "1");
+
+        assert.equal(result.order_id, 42);
+
+        assert.equal(
+            result.razorpay_order_id,
+            providerOrderId
+        );
+
+        assert.equal(
+            result.state,
+            "completed"
+        );
+
+        assert.equal(
+            result.last_error_code,
+            scenario.marker
+        );
+
+        assert.deepEqual(
+            result,
+            storedAttempt
+        );
+    });
+}
+
+
+// ==================================================
+// END OF F122 VERIFICATION MARKER TESTS
+// ==================================================

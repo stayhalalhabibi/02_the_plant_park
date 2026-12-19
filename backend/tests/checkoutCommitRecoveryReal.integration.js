@@ -1,4 +1,3 @@
-
 "use strict";
 
 const {
@@ -20,7 +19,9 @@ const {
 
 const {
     createOrder,
-    getOrder
+    getOrder,
+    UncertainCommitError,
+    isUncertainCommitError
 } = require("../utils/orderLifecycle");
 
 const {
@@ -269,9 +270,7 @@ async function checkConsistency() {
 
     try {
 
-        await assertReservationConsistency(
-            client
-        );
+        await assertReservationConsistency(client);
 
     } finally {
 
@@ -393,9 +392,7 @@ async function cleanup() {
             [customerIds]
         );
 
-        await assertReservationConsistency(
-            client
-        );
+        await assertReservationConsistency(client);
     });
 }
 
@@ -525,15 +522,10 @@ afterEach(async () => {
 });
 
 // ======================================================
-// 7. SUCCESSFUL CHECKOUT
+// 7. FAULT-INJECTION HELPERS
 // ======================================================
 
-
-
-// ======================================================
-// CHECKOUT COMMIT RECOVERY
 // Real PostgreSQL with application-level fault injection.
-// ======================================================
 
 function connectionError(message) {
 
@@ -549,7 +541,9 @@ function createFaultPool(mode) {
     const allowed = new Set([
         "before_commit",
         "after_commit",
-        "after_commit_rollback_failure"
+        "after_commit_rollback_failure",
+        "operation_failure",
+        "operation_rollback_failure"
     ]);
 
     assert.ok(allowed.has(mode));
@@ -558,6 +552,7 @@ function createFaultPool(mode) {
         commitAttempts: 0,
         actualCommits: 0,
         injectedFailures: 0,
+        operationFailures: 0,
         rollbackAttempts: 0,
         rollbackFailures: 0,
         releaseCalls: 0,
@@ -588,8 +583,13 @@ function createFaultPool(mode) {
 
                     const command =
                         typeof sql === "string"
-                            ? sql.trim().toUpperCase()
+                            ? sql
+                                .replace(/\s+/g, " ")
+                                .trim()
+                                .toUpperCase()
                             : "";
+
+                    // COMMIT boundary fault injection.
 
                     if (command === "COMMIT") {
 
@@ -605,17 +605,35 @@ function createFaultPool(mode) {
                             );
                         }
 
-                        await client.query(sql, ...args);
+                        const result = await client.query(
+                            sql,
+                            ...args
+                        );
+
+                        assert.equal(
+                            result.command,
+                            "COMMIT"
+                        );
 
                         trace.actualCommits++;
 
-                        injected = true;
-                        trace.injectedFailures++;
+                        if (
+                            mode === "after_commit" ||
+                            mode === "after_commit_rollback_failure"
+                        ) {
 
-                        throw connectionError(
-                            "Synthetic lost COMMIT acknowledgment"
-                        );
+                            injected = true;
+                            trace.injectedFailures++;
+
+                            throw connectionError(
+                                "Synthetic lost COMMIT acknowledgment"
+                            );
+                        }
+
+                        return result;
                     }
+
+                    // Explicit rollback handling.
 
                     if (command === "ROLLBACK") {
 
@@ -623,8 +641,10 @@ function createFaultPool(mode) {
 
                         if (
                             injected &&
-                            mode ===
-                                "after_commit_rollback_failure"
+                            (
+                                mode === "operation_rollback_failure" ||
+                                mode === "after_commit_rollback_failure"
+                            )
                         ) {
 
                             trace.rollbackFailures++;
@@ -633,22 +653,60 @@ function createFaultPool(mode) {
                                 "Synthetic rollback connection failure"
                             );
                         }
+
+                        return client.query(
+                            sql,
+                            ...args
+                        );
                     }
 
-                    return client.query(sql, ...args);
+                    // Execute actual database operation.
+
+                    const result = await client.query(
+                        sql,
+                        ...args
+                    );
+
+                    // Inject failure after transactional order-item
+                    // writes, but before COMMIT is attempted.
+
+                    if (
+                        !injected &&
+                        (
+                            mode === "operation_failure" ||
+                            mode === "operation_rollback_failure"
+                        ) &&
+                        command.startsWith(
+                            "INSERT INTO PUBLIC.ORDER_ITEMS"
+                        )
+                    ) {
+
+                        assert.ok(result.rowCount > 0);
+
+                        injected = true;
+
+                        trace.injectedFailures++;
+                        trace.operationFailures++;
+
+                        throw connectionError(
+                            "Synthetic pre-COMMIT operation failure"
+                        );
+                    }
+
+                    return result;
                 },
 
                 release(discard = false) {
 
                     trace.releaseCalls++;
 
-                    trace.discarded =
-                        Boolean(discard);
+                    trace.discarded = Boolean(discard);
 
-                    // Always destroy the fault-injected
-                    // physical connection for test safety.
-                    // Record the application's actual
-                    // disposal decision separately.
+                    // Always destroy the fault-injected physical
+                    // connection for integration test safety.
+                    //
+                    // Record the application's actual disposal
+                    // decision separately.
 
                     client.release(true);
                 }
@@ -656,31 +714,89 @@ function createFaultPool(mode) {
         }
     };
 
-    return { database, trace };
+    return {
+        database,
+        trace
+    };
 }
+
+// ======================================================
+// 8. STRUCTURED UNCERTAIN COMMIT ASSERTION
+// ======================================================
+
+function assertUncertainCommit(error) {
+
+    assert.ok(
+        error instanceof UncertainCommitError
+    );
+
+    assert.equal(
+        isUncertainCommitError(error),
+        true
+    );
+
+    assert.equal(
+        error.code,
+        "DATABASE_COMMIT_UNCERTAIN"
+    );
+
+    assert.equal(error.status, 503);
+
+    assert.equal(
+        error.commitOutcome,
+        "unknown"
+    );
+
+    assert.equal(
+        error.recoveryRequired,
+        true
+    );
+
+    assert.equal(
+        error.safeToRetryAutomatically,
+        false
+    );
+
+    assert.ok(error.cause instanceof Error);
+
+    assert.equal(
+        error.cause.code,
+        "ECONNRESET"
+    );
+
+    return true;
+}
+
+// ======================================================
+// 9. DATABASE RECOVERY SNAPSHOT
+// ======================================================
 
 async function recoverySnapshot() {
 
     const tables = [
-        "users",
-        "categories",
-        "plants",
-        "orders",
-        "order_items",
-        "cart_items",
-        "favorites",
-        "payment_attempts",
-        "payment_transactions",
-        "payment_webhook_events",
-        "order_fulfillments",
-        "admins",
-        "admin_audit_logs",
-        "admin_auth_verifications",
-        "admin_invitations",
-        "admin_permission_assignments",
-        "admin_permissions",
-        "auth_verifications"
-    ];
+    "users",
+    "categories",
+    "plants",
+    "cart_items",
+    "favorites",
+    "orders",
+    "order_items",
+    "payment_attempts",
+    "payment_transactions",
+    "order_fulfillments",
+    "payment_webhook_events",
+    "payment_webhook_payloads",
+    "payment_webhook_deliveries",
+    "payment_recovery_jobs",
+    "admins",
+    "admin_permissions",
+    "admin_permission_assignments",
+    "admin_invitations",
+    "admin_auth_verifications",
+    "admin_audit_logs",
+    "admin_audit_operations",
+    "auth_verifications"
+];
 
     const client = await safePool.connect();
 
@@ -715,8 +831,11 @@ async function recoverySnapshot() {
         discard = true;
 
         try {
+
             await client.query("ROLLBACK");
+
         } catch {
+
             // Connection will be discarded.
         }
 
@@ -727,6 +846,10 @@ async function recoverySnapshot() {
         client.release(discard);
     }
 }
+
+// ======================================================
+// 10. RECOVERED ORDER VALIDATION
+// ======================================================
 
 async function assertRecoveryOrder(
     customerId,
@@ -783,6 +906,10 @@ async function assertRecoveryOrder(
     return order;
 }
 
+// ======================================================
+// 11. SIMULATED COMMITTED CHECKOUT
+// ======================================================
+
 async function simulateCommittedCheckout(
     quantity = 4,
     mode = "after_commit"
@@ -805,13 +932,17 @@ async function simulateCommittedCheckout(
             BODY,
             fault.database
         ),
-        { code: "ECONNRESET" }
+        assertUncertainCommit
     );
 
     assert.equal(fault.trace.commitAttempts, 1);
     assert.equal(fault.trace.actualCommits, 1);
     assert.equal(fault.trace.injectedFailures, 1);
+    assert.equal(fault.trace.operationFailures, 0);
+    assert.equal(fault.trace.rollbackAttempts, 0);
+    assert.equal(fault.trace.rollbackFailures, 0);
     assert.equal(fault.trace.releaseCalls, 1);
+    assert.equal(fault.trace.discarded, true);
 
     const order = await assertRecoveryOrder(
         customerA,
@@ -838,9 +969,15 @@ async function simulateCommittedCheckout(
     };
 }
 
-// CR01: Failure before COMMIT.
+// ======================================================
+// 12. CHECKOUT COMMIT RECOVERY TESTS
+// ======================================================
 
-test("CR01: pre-COMMIT failure rolls back all writes", async () => {
+// ------------------------------------------------------
+// CR01: COMMIT invocation fails before transmission.
+// ------------------------------------------------------
+
+test("CR01: uncertain COMMIT before transmission preserves database state", async () => {
 
     await addCart(customerA, monstera.id, 4);
 
@@ -857,30 +994,46 @@ test("CR01: pre-COMMIT failure rolls back all writes", async () => {
             BODY,
             fault.database
         ),
-        { code: "ECONNRESET" }
+        assertUncertainCommit
     );
 
+    assert.equal(fault.trace.commitAttempts, 1);
     assert.equal(fault.trace.actualCommits, 0);
-    assert.equal(fault.trace.rollbackAttempts, 1);
+    assert.equal(fault.trace.injectedFailures, 1);
+    assert.equal(fault.trace.operationFailures, 0);
+    assert.equal(fault.trace.rollbackAttempts, 0);
+    assert.equal(fault.trace.rollbackFailures, 0);
+    assert.equal(fault.trace.releaseCalls, 1);
+    assert.equal(fault.trace.discarded, true);
+
+    // Destroying the connection must leave no committed writes.
 
     assert.deepEqual(
         await recoverySnapshot(),
         baseline
     );
 
+    await checkConsistency();
+
+    // Explicit recovery using the original checkout key.
+
     const retry = await checkout(customerA, key);
 
     assert.equal(retry.replayed, false);
 
     await assertRecoveryOrder(
-        customerA, key, 4
+        customerA,
+        key,
+        4
     );
 
     assert.equal((await counts()).orders, 1);
     assert.equal((await counts()).reserved, 4);
 });
 
-// CR02: Actual COMMIT with simulated acknowledgment loss.
+// ------------------------------------------------------
+// CR02: Actual COMMIT with acknowledgment loss.
+// ------------------------------------------------------
 
 test("CR02: committed checkout is recovered using original key", async () => {
 
@@ -902,46 +1055,53 @@ test("CR02: committed checkout is recovered using original key", async () => {
     );
 });
 
-// CR03 and CR04: Repeated retries.
+// ------------------------------------------------------
+// CR03 and CR04: Repeated checkout retries.
+// ------------------------------------------------------
 
 for (const [id, repetitions] of [
     ["CR03", 10],
     ["CR04", 100]
 ]) {
 
-    test(`${id}: ${repetitions} retries preserve committed order`, async () => {
+    test(
+        `${id}: ${repetitions} retries preserve committed order`,
+        async () => {
 
-        const { key, order } =
-            await simulateCommittedCheckout();
+            const { key, order } =
+                await simulateCommittedCheckout();
 
-        const committed = await recoverySnapshot();
+            const committed = await recoverySnapshot();
 
-        for (let i = 0; i < repetitions; i++) {
+            for (let i = 0; i < repetitions; i++) {
 
-            const retry = await checkout(
-                customerA,
-                key
+                const retry = await checkout(
+                    customerA,
+                    key
+                );
+
+                assert.equal(retry.replayed, true);
+                assert.equal(retry.order.id, order.id);
+                assert.equal(retry.items.length, 1);
+                assert.equal(retry.items[0].quantity, 4);
+            }
+
+            assert.deepEqual(
+                await recoverySnapshot(),
+                committed
             );
 
-            assert.equal(retry.replayed, true);
-            assert.equal(retry.order.id, order.id);
-            assert.equal(retry.items.length, 1);
-            assert.equal(retry.items[0].quantity, 4);
+            assert.equal((await counts()).orders, 1);
+            assert.equal((await counts()).reserved, 4);
+
+            await checkConsistency();
         }
-
-        assert.deepEqual(
-            await recoverySnapshot(),
-            committed
-        );
-
-        assert.equal((await counts()).orders, 1);
-        assert.equal((await counts()).reserved, 4);
-
-        await checkConsistency();
-    });
+    );
 }
 
+// ------------------------------------------------------
 // CR05: Changed request payload.
+// ------------------------------------------------------
 
 test("CR05: conflicting address cannot replace committed checkout", async () => {
 
@@ -964,7 +1124,9 @@ test("CR05: conflicting address cannot replace committed checkout", async () => 
     );
 });
 
+// ------------------------------------------------------
 // CR06: Different checkout key.
+// ------------------------------------------------------
 
 test("CR06: different key cannot duplicate unresolved checkout", async () => {
 
@@ -983,14 +1145,20 @@ test("CR06: different key cannot duplicate unresolved checkout", async () => {
     );
 });
 
+// ------------------------------------------------------
 // CR07: Customer isolation.
+// ------------------------------------------------------
 
 test("CR07: same key remains independent across customers", async () => {
 
     const { key, order } =
         await simulateCommittedCheckout(4);
 
-    await addCart(customerB, monstera.id, 2);
+    await addCart(
+        customerB,
+        monstera.id,
+        2
+    );
 
     const other = await checkout(customerB, key);
 
@@ -998,11 +1166,15 @@ test("CR07: same key remains independent across customers", async () => {
     assert.notEqual(other.order.id, order.id);
 
     await assertRecoveryOrder(
-        customerA, key, 4
+        customerA,
+        key,
+        4
     );
 
     await assertRecoveryOrder(
-        customerB, key, 2
+        customerB,
+        key,
+        2
     );
 
     assert.equal((await counts()).orders, 2);
@@ -1014,7 +1186,9 @@ test("CR07: same key remains independent across customers", async () => {
     assert.equal(retry.replayed, true);
 });
 
+// ------------------------------------------------------
 // CR08: Cart modification after committed checkout.
+// ------------------------------------------------------
 
 test("CR08: cart changes do not alter recovered order", async () => {
 
@@ -1044,9 +1218,11 @@ test("CR08: cart changes do not alter recovered order", async () => {
     assert.equal((await counts()).reserved, 4);
 });
 
-// CR09: Broken connection during rollback.
+// ------------------------------------------------------
+// CR09: Uncertain COMMIT must never attempt rollback.
+// ------------------------------------------------------
 
-test("CR09: rollback failure discards connection and preserves order", async () => {
+test("CR09: uncertain COMMIT avoids rollback and preserves committed order", async () => {
 
     const { key, order, trace } =
         await simulateCommittedCheckout(
@@ -1054,8 +1230,17 @@ test("CR09: rollback failure discards connection and preserves order", async () 
             "after_commit_rollback_failure"
         );
 
-    assert.equal(trace.rollbackAttempts, 1);
-    assert.equal(trace.rollbackFailures, 1);
+    assert.equal(trace.commitAttempts, 1);
+    assert.equal(trace.actualCommits, 1);
+    assert.equal(trace.injectedFailures, 1);
+
+    // The adapter would reject rollback if attempted.
+    // The transaction manager must never reach that path.
+
+    assert.equal(trace.rollbackAttempts, 0);
+    assert.equal(trace.rollbackFailures, 0);
+
+    assert.equal(trace.releaseCalls, 1);
     assert.equal(trace.discarded, true);
 
     const committed = await recoverySnapshot();
@@ -1069,9 +1254,16 @@ test("CR09: rollback failure discards connection and preserves order", async () 
         await recoverySnapshot(),
         committed
     );
+
+    assert.equal((await counts()).orders, 1);
+    assert.equal((await counts()).reserved, 4);
+
+    await checkConsistency();
 });
 
-// CR10: Deliberate connection-disposal diagnostic.
+// ------------------------------------------------------
+// CR10: Uncertain connection disposal.
+// ------------------------------------------------------
 
 test("CR10: uncertain COMMIT must discard connection", async () => {
 
@@ -1091,6 +1283,172 @@ test("CR10: uncertain COMMIT must discard connection", async () => {
         "Transaction manager must discard connection after uncertain COMMIT"
     );
 });
+
+// ======================================================
+// 13. ADDITIONAL PRE-COMMIT FAILURE SAFETY
+// ======================================================
+
+// CR11: Genuine operation failure with successful rollback.
+// CR12: Genuine operation failure with failed rollback.
+
+for (const scenario of [
+
+    {
+        id: "CR11",
+        name: "operation failure rolls back all writes",
+        mode: "operation_failure",
+        rollbackFailures: 0,
+        discarded: false
+    },
+
+    {
+        id: "CR12",
+        name: "rollback failure discards connection without persisting writes",
+        mode: "operation_rollback_failure",
+        rollbackFailures: 1,
+        discarded: true
+    }
+
+]) {
+
+    test(
+        `${scenario.id}: ${scenario.name}`,
+        async () => {
+
+            await addCart(
+                customerA,
+                monstera.id,
+                4
+            );
+
+            const key = newKey();
+
+            const baseline = await recoverySnapshot();
+
+            const fault = createFaultPool(
+                scenario.mode
+            );
+
+            await assert.rejects(
+
+                checkout(
+                    customerA,
+                    key,
+                    BODY,
+                    fault.database
+                ),
+
+                error => {
+
+                    assert.equal(
+                        error.code,
+                        "ECONNRESET"
+                    );
+
+                    assert.equal(
+                        error.message,
+                        "Synthetic pre-COMMIT operation failure"
+                    );
+
+                    assert.equal(
+                        isUncertainCommitError(error),
+                        false
+                    );
+
+                    return true;
+                }
+            );
+
+            assert.equal(
+                fault.trace.commitAttempts,
+                0
+            );
+
+            assert.equal(
+                fault.trace.actualCommits,
+                0
+            );
+
+            assert.equal(
+                fault.trace.injectedFailures,
+                1
+            );
+
+            assert.equal(
+                fault.trace.operationFailures,
+                1
+            );
+
+            assert.equal(
+                fault.trace.rollbackAttempts,
+                1
+            );
+
+            assert.equal(
+                fault.trace.rollbackFailures,
+                scenario.rollbackFailures
+            );
+
+            assert.equal(
+                fault.trace.releaseCalls,
+                1
+            );
+
+            assert.equal(
+                fault.trace.discarded,
+                scenario.discarded
+            );
+
+            // All transactional writes must disappear.
+
+            assert.deepEqual(
+                await recoverySnapshot(),
+                baseline
+            );
+
+            await checkConsistency();
+
+            // Explicit recovery using the original checkout key.
+
+            const retry = await checkout(
+                customerA,
+                key
+            );
+
+            assert.equal(
+                retry.replayed,
+                false
+            );
+
+            await assertRecoveryOrder(
+                customerA,
+                key,
+                4
+            );
+
+            assert.equal(
+                (await counts()).orders,
+                1
+            );
+
+            assert.equal(
+                (await counts()).items,
+                1
+            );
+
+            assert.equal(
+                (await counts()).reserved,
+                4
+            );
+
+            await checkConsistency();
+        }
+    );
+}
+
+// ======================================================
+// 14. FINAL DATABASE CLEANUP AND VERIFICATION
+// ======================================================
 
 after(async () => {
 
@@ -1122,17 +1480,47 @@ after(async () => {
 
             await checkConsistency();
 
-            console.log(
-                "PASS: Integration database restored."
-            );
+const finalSnapshot = await recoverySnapshot();
+
+assert.equal(
+    Object.keys(finalSnapshot).length,
+    22,
+    "Unexpected final snapshot table count"
+);
+
+for (const table of [
+    "payment_webhook_payloads",
+    "payment_webhook_deliveries",
+    "payment_recovery_jobs",
+    "admin_audit_operations"
+]) {
+    assert.deepEqual(
+        finalSnapshot[table],
+        [],
+        `Unexpected records in ${table}`
+    );
+}
+
+console.log(
+    "PASS: All four new migration tables remain empty."
+);
+
+console.log(
+    "PASS: Integration database restored."
+);
         }
 
     } finally {
 
         if (guard) {
+
             guard.release(true);
         }
 
         await pool.end();
     }
 });
+
+// ======================================================
+// END OF CHECKOUT COMMIT RECOVERY INTEGRATION TESTS
+// ======================================================

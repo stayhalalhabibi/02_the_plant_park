@@ -1,10 +1,10 @@
 
 "use strict";
 
-// ==================================================
+// ======================================================
 // THE PLANT PARK
-// PAYMENT RECONCILIATION ROUTES
-// ==================================================
+// CUSTOMER PAYMENT RECONCILIATION ROUTES
+// ======================================================
 
 const express = require("express");
 
@@ -16,11 +16,8 @@ const authMiddleware =
     require("../middleware/authMiddleware");
 
 const {
-    getPaymentService
-} = require("../services/paymentService");
-
-const {
     PaymentError,
+    validateCustomerId,
     validateOrderId
 } = require("../utils/paymentValidation");
 
@@ -32,50 +29,18 @@ const {
     isPlainObject
 } = require("../utils/inputValidation");
 
+const {
+    isUncertainCommitError
+} = require("../utils/orderLifecycle");
 
-// ==================================================
-// 1. INITIALIZE ROUTER
-// ==================================================
-
-const router = express.Router();
-
-
-// ==================================================
-// 2. CUSTOMER RATE LIMIT
-// ==================================================
-
-const reconciliationLimiter = rateLimit({
-
-    windowMs: 60 * 1000,
-
-    limit: 5,
-
-    standardHeaders: "draft-8",
-
-    legacyHeaders: false,
-
-    keyGenerator: (req) =>
-        `customer:${req.user.id}`,
-
-    handler: (req, res) => {
-
-        return res.status(429).json({
-
-            code: "RECONCILIATION_RATE_LIMIT",
-
-            message:
-                "Too many recovery requests. Please try again later."
-
-        });
-
-    }
-
-});
+const {
+    getCustomerPaymentRecoveryService
+} = require("../services/customerPaymentRecoveryService");
 
 
-// ==================================================
-// 3. VALIDATE REQUEST BODY
-// ==================================================
+// ======================================================
+// 1. VALIDATE PUBLIC REQUEST
+// ======================================================
 
 function validateReconciliationRequest(body) {
 
@@ -107,151 +72,419 @@ function validateReconciliationRequest(body) {
             validateOrderId(body.order_id),
 
         attemptId:
-            validateAttemptId(body.attempt_id)
+            String(validateAttemptId(body.attempt_id))
 
     });
 
 }
 
 
-// ==================================================
-// 4. SERIALIZE PUBLIC RESPONSE
-// ==================================================
+function validateStatusOrderId(value) {
 
-function sendReconciliationResult(res, result) {
+    if (
+        typeof value !== "string" ||
+        !/^[1-9][0-9]{0,9}$/.test(value)
+    ) {
 
-    switch (result.outcome) {
+        throw new PaymentError(
 
-        case "linked":
+            "INVALID_ORDER_ID",
 
-            return res.status(
-                result.requiresReview ? 409 : 200
-            ).json({
+            "A valid order ID is required.",
 
-                outcome: "linked",
+            400
 
-                attempt_id: result.attemptId,
+        );
 
-                state: result.state,
+    }
 
-                requires_review:
-                    result.requiresReview,
+    return validateOrderId(Number(value));
 
-                message: result.requiresReview
-
-                    ? "Payment requires manual review."
-
-                    : "Payment attempt recovered. Check the order status."
-
-            });
+}
 
 
-        case "already_processed":
+function assertNoQueryParameters(req) {
 
-            return res.status(200).json({
+    if (Object.keys(req.query || {}).length !== 0) {
 
-                outcome: "already_processed",
+        throw new PaymentError(
 
-                attempt_id: result.attemptId,
+            "INVALID_RECOVERY_REQUEST",
 
-                state: result.state,
+            "Query parameters are not accepted.",
 
-                message:
-                    "Check the current order status."
+            400
 
-            });
-
-
-        case "not_found":
-
-        case "search_incomplete":
-
-            return res.status(202).json({
-
-                outcome: result.outcome,
-
-                attempt_id: result.attemptId,
-
-                message:
-                    "Payment recovery remains unresolved. Do not initiate another payment."
-
-            });
-
-
-        case "ambiguous":
-
-        case "conflict":
-
-            return res.status(409).json({
-
-                outcome: result.outcome,
-
-                attempt_id: result.attemptId,
-
-                requires_review: true,
-
-                message:
-                    "Payment requires manual review."
-
-            });
-
-
-        default:
-
-            return res.status(500).json({
-
-                code: "RECONCILIATION_FAILED",
-
-                message:
-                    "Payment recovery is unavailable."
-
-            });
+        );
 
     }
 
 }
 
 
-// ==================================================
-// 5. RECONCILE PAYMENT ATTEMPT
-//
-// POST /api/payments/reconciliation
-// ==================================================
+// ======================================================
+// 2. CUSTOMER RATE LIMITING
+// ======================================================
 
-router.post(
+function createCustomerLimiter(limit) {
 
-    "/",
+    return rateLimit({
 
-    authMiddleware,
+        windowMs: 60 * 1000,
 
-    reconciliationLimiter,
+        limit,
 
-    async (req, res) => {
+        standardHeaders: "draft-8",
+
+        legacyHeaders: false,
+
+        keyGenerator: req =>
+
+            `customer:${req.user.id}`,
+
+        handler: (req, res) => {
+
+            return res.status(429).json({
+
+                code: "RECOVERY_RATE_LIMIT",
+
+                message:
+
+                    "Too many payment recovery requests. Please try again later.",
+
+                safe_to_retry_automatically: false
+
+            });
+
+        }
+
+    });
+
+}
+
+
+// ======================================================
+// 3. SAFE ERROR RESPONSE
+// ======================================================
+
+function sendRecoveryError(
+    res,
+    error,
+    logger = console
+) {
+
+    if (
+        !isUncertainCommitError(error) &&
+
+        error instanceof PaymentError &&
+
+        [400, 401, 403, 404, 409, 429]
+            .includes(error.status)
+    ) {
+
+        const messages = {
+
+            400: "Invalid payment recovery request.",
+
+            401: "Authentication is required.",
+
+            403: "Payment recovery is not permitted.",
+
+            404: "Payment resource not found.",
+
+            409: "Payment requires review.",
+
+            429: "Too many recovery requests."
+
+        };
+
+        return res.status(error.status).json({
+
+            code: "RECOVERY_REQUEST_REJECTED",
+
+            message: messages[error.status],
+
+            safe_to_retry_automatically: false
+
+        });
+
+    }
+
+    const code = isUncertainCommitError(error)
+
+        ? "DATABASE_COMMIT_UNCERTAIN"
+
+        : "RECOVERY_UNAVAILABLE";
+
+    try {
+
+        logger.error(
+
+            "[Customer Payment Recovery]",
+
+            { code }
+
+        );
+
+    } catch {
+
+        // Logging must not change the response.
+
+    }
+
+    return res.status(503).json({
+
+        code,
+
+        message:
+
+            "Payment recovery could not be confirmed. Check the existing order before attempting another payment.",
+
+        recovery_required: true,
+
+        safe_to_retry_automatically: false
+
+    });
+
+}
+
+
+// ======================================================
+// 4. RECONCILIATION HTTP STATUS
+// ======================================================
+
+function getReconciliationHttpStatus(result) {
+
+    if (!result || !result.status) {
+
+        throw new PaymentError(
+
+            "INVALID_RECOVERY_RESULT",
+
+            "Payment recovery is unavailable.",
+
+            503
+
+        );
+
+    }
+
+    if (
+        result.requires_review === true ||
+
+        result.status.requires_review === true ||
+
+        ["ambiguous", "conflict"]
+            .includes(result.outcome)
+    ) {
+
+        return 409;
+
+    }
+
+    if (
+        ["not_found", "search_incomplete"]
+            .includes(result.outcome)
+    ) {
+
+        return 202;
+
+    }
+
+    if (
+        ["linked", "already_processed", "status_only"]
+            .includes(result.outcome)
+    ) {
+
+        return result.status.fulfilled
+
+            ? 200
+
+            : 202;
+
+    }
+
+    throw new PaymentError(
+
+        "INVALID_RECOVERY_OUTCOME",
+
+        "Payment recovery is unavailable.",
+
+        503
+
+    );
+
+}
+
+
+// ======================================================
+// 5. CREATE CUSTOMER RECOVERY ROUTER
+// ======================================================
+
+function createPaymentReconciliationRoutes({
+
+    serviceProvider =
+        getCustomerPaymentRecoveryService,
+
+    authenticate = authMiddleware,
+
+    logger = console
+
+} = {}) {
+
+    if (
+        typeof serviceProvider !== "function" ||
+
+        typeof authenticate !== "function"
+    ) {
+
+        throw new TypeError(
+
+            "Invalid recovery router dependencies."
+
+        );
+
+    }
+
+    const router = express.Router();
+
+    const statusLimiter =
+        createCustomerLimiter(60);
+
+    const reconciliationLimiter =
+        createCustomerLimiter(5);
+
+
+    // ==================================================
+    // A. COMMON RESPONSE PROTECTION
+    // ==================================================
+
+    router.use((req, res, next) => {
 
         res.set("Cache-Control", "no-store");
 
+        return next();
+
+    });
+
+    router.use(authenticate);
+
+
+    // ==================================================
+    // B. VALIDATE AUTHENTICATED CUSTOMER
+    // ==================================================
+
+    router.use((req, res, next) => {
+
         try {
 
-            // A. Validate customer input.
+            validateCustomerId(req.user?.id);
 
-            const request =
-                validateReconciliationRequest(
-                    req.body
+            return next();
+
+        } catch (error) {
+
+            return res.status(401).json({
+
+                code: "INVALID_CUSTOMER_IDENTITY",
+
+                message: "Authentication is required."
+
+            });
+
+        }
+
+    });
+
+
+    // ==================================================
+    // C. DISCOVER PAYMENT STATUS
+    //
+    // GET /api/payments/reconciliation/:orderId
+    // ==================================================
+
+    router.get(
+
+        "/:orderId",
+
+        statusLimiter,
+
+        async (req, res) => {
+
+            try {
+
+                assertNoQueryParameters(req);
+
+                const customerId =
+                    validateCustomerId(req.user.id);
+
+                const orderId =
+                    validateStatusOrderId(
+                        req.params.orderId
+                    );
+
+                const service = serviceProvider();
+
+                const result = await service.getStatus(
+
+                    customerId,
+
+                    orderId
+
                 );
 
+                return res.status(200).json(result);
 
-            // B. Obtain central payment service.
+            } catch (error) {
 
-            const paymentService =
-                getPaymentService();
+                return sendRecoveryError(
+
+                    res,
+
+                    error,
+
+                    logger
+
+                );
+
+            }
+
+        }
+
+    );
 
 
-            // C. Reconcile the owned payment attempt.
+    // ==================================================
+    // D. RECONCILE EXISTING PAYMENT ATTEMPT
+    //
+    // POST /api/payments/reconciliation
+    // ==================================================
 
-            const result =
-                await paymentService.reconcileAttempt(
+    router.post(
 
-                    req.user.id,
+        "/",
+
+        reconciliationLimiter,
+
+        async (req, res) => {
+
+            try {
+
+                assertNoQueryParameters(req);
+
+                const customerId =
+                    validateCustomerId(req.user.id);
+
+                const request =
+                    validateReconciliationRequest(
+                        req.body
+                    );
+
+                const service = serviceProvider();
+
+                const result = await service.reconcile(
+
+                    customerId,
 
                     request.orderId,
 
@@ -259,44 +492,92 @@ router.post(
 
                 );
 
+                const status =
+                    getReconciliationHttpStatus(result);
 
-            // D. Return sanitized result.
+                return res.status(status).json({
 
-            return sendReconciliationResult(
-                res,
-                result
-            );
+                    outcome: result.outcome,
 
-        } catch (error) {
+                    order_id: result.status.order_id,
 
-            // Never expose raw database or provider
-            // error details to the customer.
+                    attempt_id: result.status.attempt_id,
 
-            console.error(
-                "Payment reconciliation failed:",
-                error instanceof PaymentError
-                    ? error.code
-                    : "UNEXPECTED_ERROR"
-            );
+                    state: status === 409
 
-            return res.status(503).json({
+                        ? "review_required"
 
-                code: "RECONCILIATION_UNAVAILABLE",
+                        : result.status.state,
 
-                message:
-                    "Payment recovery is unavailable. Check the order status before retrying."
+                    fulfilled:
 
-            });
+                        status !== 409 &&
+
+                        result.status.fulfilled === true,
+
+                    requires_review: status === 409,
+
+                    recovery_required:
+
+                        status === 409 ||
+
+                        result.status.fulfilled !== true,
+
+                    safe_to_retry_automatically: false,
+
+                    message: status === 409
+
+                        ? "Payment requires manual review."
+
+                        : result.status.message
+
+                });
+
+            } catch (error) {
+
+                return sendRecoveryError(
+
+                    res,
+
+                    error,
+
+                    logger
+
+                );
+
+            }
 
         }
 
-    }
+    );
 
-);
+    return router;
+
+}
 
 
-// ==================================================
-// 6. EXPORT ROUTER
-// ==================================================
+// ======================================================
+// 6. DEFAULT CANDIDATE ROUTER
+// ======================================================
+
+const router =
+    createPaymentReconciliationRoutes();
+
+
+// ======================================================
+// 7. PUBLIC EXPORTS
+// ======================================================
 
 module.exports = router;
+
+module.exports.createPaymentReconciliationRoutes =
+    createPaymentReconciliationRoutes;
+
+module.exports.validateReconciliationRequest =
+    validateReconciliationRequest;
+
+module.exports.validateStatusOrderId =
+    validateStatusOrderId;
+
+module.exports.getReconciliationHttpStatus =
+    getReconciliationHttpStatus;

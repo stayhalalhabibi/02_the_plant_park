@@ -86,7 +86,8 @@ async function findVerificationAttempt(
             amount_paise,
             currency,
             razorpay_order_id,
-            state
+            state,
+            last_error_code
         FROM public.payment_attempts
         WHERE order_id = $1
           AND razorpay_order_id = $2

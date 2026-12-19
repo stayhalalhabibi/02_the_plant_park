@@ -455,26 +455,48 @@ function assertRecoveryFenceIdentity({
     // Validate stored provider order binding.
     // ==============================================
 
+         // The payment attempt must always contain the exact
+    // independently validated provider order identity.
+
+    const attemptProviderMatches =
+        attempt.razorpay_order_id ===
+            identity.providerOrderId;
+
+    // An order may not yet contain its provider order ID
+    // during the pending, pre-fulfillment lifecycle.
+
+        const pendingOrderWithoutProviderId =
+        order.razorpay_order_id === null &&
+        order.status === "pending" &&
+        order.payment_status === "pending" &&
+        order.inventory_deducted === false &&
+        (
+            order.reservation_status === "active" ||
+            order.reservation_status === "released"
+        ) &&
+        (
+            attempt.state === "awaiting_payment" ||
+            attempt.state === "captured" ||
+            attempt.state === "review_required"
+        );
+
+    const orderProviderMatches =
+        order.razorpay_order_id ===
+            identity.providerOrderId;
+
     if (
-
-        attempt.razorpay_order_id !==
-            identity.providerOrderId ||
-
-        order.razorpay_order_id !==
-            identity.providerOrderId
-
+        !attemptProviderMatches ||
+        (
+            !orderProviderMatches &&
+            !pendingOrderWithoutProviderId
+        )
     ) {
 
         reject(
-
             "PAYMENT_IDENTITY_MISMATCH",
-
             "Recovery provider order identity mismatch."
-
         );
-
     }
-
 
     // ==============================================
     // Support validated provider observations

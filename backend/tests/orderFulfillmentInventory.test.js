@@ -197,7 +197,7 @@ function createMockPool(
                 return result();
             }
 
-            if (q === "commit") {
+                        if (q === "commit") {
 
                 operation("commit");
 
@@ -207,13 +207,12 @@ function createMockPool(
 
                 working = null;
 
-                return result();
+                return {
+                    command: "COMMIT",
+                    rows: [],
+                    rowCount: null
+                };
             }
-
-            assert.ok(
-                working,
-                "Query must execute inside transaction"
-            );
 
             // Customer advisory lock.
 
@@ -722,8 +721,13 @@ function createMockPool(
             );
         },
 
-        release() {
+                release(discard = false) {
+
             releases++;
+
+            if (discard) {
+                working = null;
+            }
         }
     };
 

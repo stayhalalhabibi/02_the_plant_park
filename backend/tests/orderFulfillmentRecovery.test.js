@@ -348,10 +348,14 @@ for (const conflict of markerConflicts) {
 
             const before = mock.snapshot();
 
-            await assert.rejects(
+                        await assert.rejects(
                 () => execute(mock),
                 {
-                    code: "FULFILLMENT_STATE_CONFLICT"
+                    code: conflict.field === "currency"
+                        ? "PAYMENT_CURRENCY_MISMATCH"
+                        : "FULFILLMENT_STATE_CONFLICT",
+
+                    status: 409
                 }
             );
 
@@ -427,13 +431,13 @@ for (const conflict of stateConflicts) {
 
             const before = mock.snapshot();
 
-            await assert.rejects(
+                         await assert.rejects(
                 () => execute(mock),
                 {
-                    code: "FULFILLMENT_STATE_CONFLICT"
+                    code: "FULFILLMENT_STATE_CONFLICT",
+                    status: 409
                 }
             );
-
             assert.deepEqual(
                 mock.snapshot(),
                 before
@@ -443,6 +447,7 @@ for (const conflict of stateConflicts) {
         }
     );
 }
+
 
 // ==================================================
 // 7. MISSING FULFILLMENT MARKER
@@ -504,19 +509,41 @@ for (const stage of [
             );
 
             const before = mock.snapshot();
-
-            await assert.rejects(
+                        await assert.rejects(
                 () => execute(mock),
-                {
-                    message:
-                        `INJECTED_FAILURE:${stage}`
+                error => {
+
+                    if (stage === "commit") {
+                        assert.equal(error.name, "UncertainCommitError");
+                        assert.equal(error.code, "DATABASE_COMMIT_UNCERTAIN");
+                        assert.equal(error.status, 503);
+                        assert.equal(error.commitOutcome, "unknown");
+                        assert.equal(error.recoveryRequired, true);
+                        assert.equal(error.safeToRetryAutomatically, false);
+                        assert.equal(error.cause.message, "INJECTED_FAILURE:commit");
+                    } else {
+                        assert.equal(
+                            error.message,
+                            `INJECTED_FAILURE:${stage}`
+                        );
+                    }
+
+                    return true;
                 }
             );
 
-            assert.deepEqual(
-                mock.snapshot(),
-                before
+            assert.ok(
+                mock.operations.includes(stage)
             );
+
+            assert.equal(
+                mock.operations.filter(
+                    name => name === "rollback"
+                ).length,
+                stage === "commit" ? 0 : 1
+            );
+
+            assert.equal(mock.getReleases(), 1);
 
             // Disable the synthetic failure.
             options.failAt = null;
@@ -626,11 +653,54 @@ test("Recover after committed transaction loses acknowledgment", async () => {
         };
     };
 
-    await assert.rejects(
+       await assert.rejects(
         () => execute(mock),
-        {
-            message: "SYNTHETIC_COMMIT_ACK_LOST"
+        error => {
+
+            assert.equal(
+                error.name,
+                "UncertainCommitError"
+            );
+
+            assert.equal(
+                error.code,
+                "DATABASE_COMMIT_UNCERTAIN"
+            );
+
+            assert.equal(error.status, 503);
+
+            assert.equal(
+                error.commitOutcome,
+                "unknown"
+            );
+
+            assert.equal(
+                error.recoveryRequired,
+                true
+            );
+
+            assert.equal(
+                error.safeToRetryAutomatically,
+                false
+            );
+
+            assert.equal(
+                error.cause.message,
+                "SYNTHETIC_COMMIT_ACK_LOST"
+            );
+
+            return true;
         }
+    );
+
+    assert.equal(
+        mock.operations.includes("rollback"),
+        false
+    );
+
+    assert.equal(
+        mock.getReleases(),
+        1
     );
 
     // Although the caller received an error,

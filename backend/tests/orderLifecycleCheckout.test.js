@@ -1,4 +1,4 @@
-
+﻿
 "use strict";
 
 const { test } = require("node:test");
@@ -128,11 +128,20 @@ function createDatabase(options = {}) {
             }
 
             // Transaction commands.
+        // Transaction commands.
+            // Transaction commands.
+
+            if (normalized === "COMMIT") {
+
+                return {
+                    ...response(),
+                    command: "COMMIT"
+                };
+            }
 
             if (
                 normalized.startsWith("BEGIN") ||
                 normalized.startsWith("SET LOCAL") ||
-                normalized === "COMMIT" ||
                 normalized === "ROLLBACK"
             ) {
                 return response();

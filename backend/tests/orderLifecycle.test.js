@@ -1,4 +1,3 @@
-
 "use strict";
 
 const { test } = require("node:test");
@@ -6,6 +5,8 @@ const assert = require("node:assert/strict");
 
 const {
     OrderError,
+    UncertainCommitError,
+    isUncertainCommitError,
     runTransaction,
     serializeOrder,
     lockOrder,
@@ -39,7 +40,20 @@ function createMockDatabase(handler = async () => ({
                 params
             });
 
-            return handler(normalized, params);
+            const result = await handler(normalized, params);
+
+            if (
+                normalized === "COMMIT" &&
+                result &&
+                result.command === undefined
+            ) {
+                return {
+                    ...result,
+                    command: "COMMIT"
+                };
+            }
+
+            return result;
         },
 
         release(discard) {
@@ -235,22 +249,41 @@ test("O08: propagates connection failure", async () => {
 
 test("O09: handles BEGIN failure", async () => {
 
+    const beginFailure = new Error("BEGIN failed");
+
+    let operationExecuted = false;
+
     const db = createMockDatabase(async sql => {
 
         if (sql.startsWith("BEGIN")) {
-            throw new Error("BEGIN failed");
+            throw beginFailure;
         }
 
         return { rows: [] };
     });
 
     await assert.rejects(
-        runTransaction(db.pool, async () => {}),
-        /BEGIN failed/
+        runTransaction(db.pool, async () => {
+            operationExecuted = true;
+        }),
+        error => {
+            assert.equal(error, beginFailure);
+            return true;
+        }
     );
 
-    assert.equal(db.queries.length, 1);
-    assert.equal(db.releases.length, 1);
+    assert.equal(operationExecuted, false);
+
+    assert.deepEqual(
+        db.queries.map(q => q.sql),
+        [
+            "BEGIN ISOLATION LEVEL READ COMMITTED"
+        ]
+    );
+
+    // Failed BEGIN must discard the connection.
+
+    assert.deepEqual(db.releases, [true]);
 });
 
 test("O10: rolls back after timeout setup failure", async () => {
@@ -275,28 +308,91 @@ test("O10: rolls back after timeout setup failure", async () => {
     );
 });
 
-test("O11: propagates commit failure", async () => {
+test("O11: uncertain COMMIT discards connection and requires recovery", async () => {
+
+    const commitFailure = new Error("Commit failed");
 
     const db = createMockDatabase(async sql => {
 
         if (sql === "COMMIT") {
-            throw new Error("Commit failed");
+            throw commitFailure;
         }
 
-        return { rows: [] };
+        return {
+            rows: [],
+            rowCount: 0
+        };
     });
 
     await assert.rejects(
-        runTransaction(db.pool, async () => ({
-            success: true
-        })),
-        /Commit failed/
+
+        runTransaction(db.pool, async () => {
+
+            return { success: true };
+        }),
+
+        error => {
+
+            assert.ok(
+                error instanceof UncertainCommitError
+            );
+
+            assert.equal(
+                isUncertainCommitError(error),
+                true
+            );
+
+            assert.equal(
+                error.code,
+                "DATABASE_COMMIT_UNCERTAIN"
+            );
+
+            assert.equal(error.status, 503);
+
+            assert.equal(
+                error.commitOutcome,
+                "unknown"
+            );
+
+            assert.equal(
+                error.recoveryRequired,
+                true
+            );
+
+            assert.equal(
+                error.safeToRetryAutomatically,
+                false
+            );
+
+            assert.equal(
+                error.cause,
+                commitFailure
+            );
+
+            return true;
+        }
     );
 
-    assert.equal(
-        db.queries.at(-1).sql,
-        "ROLLBACK"
+    assert.deepEqual(
+        db.queries.map(q => q.sql),
+        [
+            "BEGIN ISOLATION LEVEL READ COMMITTED",
+            "SET LOCAL lock_timeout = '5s'",
+            "SET LOCAL statement_timeout = '15s'",
+            "COMMIT"
+        ]
     );
+
+    // Never issue ROLLBACK after an uncertain COMMIT.
+
+    assert.equal(
+        db.queries.some(q => q.sql === "ROLLBACK"),
+        false
+    );
+
+    // Destroy the uncertain connection exactly once.
+
+    assert.deepEqual(db.releases, [true]);
 });
 
 // ======================================================
@@ -368,6 +464,7 @@ test("O16: preserves released reservation state", () => {
     );
 
     assert.equal(result.status, "cancelled");
+
     assert.equal(
         result.reservation_status,
         "released"
@@ -387,10 +484,12 @@ test("O17: preserves consumed reservation state", () => {
 
     assert.equal(result.status, "confirmed");
     assert.equal(result.payment_status, "paid");
+
     assert.equal(
         result.reservation_status,
         "consumed"
     );
+
     assert.equal(result.inventory_deducted, true);
 });
 
@@ -740,3 +839,7 @@ test("O30: rejects client-controlled order amount", async () => {
         false
     );
 });
+
+// ======================================================
+// END OF ORDER LIFECYCLE UNIT TESTS
+// ======================================================

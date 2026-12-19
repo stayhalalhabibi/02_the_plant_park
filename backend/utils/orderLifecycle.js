@@ -170,14 +170,10 @@ async function runTransaction(pool, operation) {
 
             discard = true;
 
-            // Do not reuse this connection or blindly
-            // repeat the financial operation.
-            //
             // Recovery must inspect durable evidence
             // using a fresh database connection.
 
             throw new UncertainCommitError(error);
-
         }
 
         if (started) {
@@ -186,10 +182,19 @@ async function runTransaction(pool, operation) {
 
                 await client.query("ROLLBACK");
 
+                started = false;
+
             } catch {
 
                 discard = true;
             }
+
+        } else {
+
+            // BEGIN failed or its acknowledgment was lost.
+            // Do not return a potentially unsafe connection.
+
+            discard = true;
         }
 
         throw error;
@@ -199,8 +204,6 @@ async function runTransaction(pool, operation) {
         client.release(discard);
     }
 }
-
-
 // ======================================================
 // 4. CUSTOMER-SAFE ORDER RESPONSE
 // ======================================================

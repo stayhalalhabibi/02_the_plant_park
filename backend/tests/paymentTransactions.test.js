@@ -645,6 +645,8 @@ function databaseFixture(options = {}) {
     let snapshot = null;
     let releases = 0;
 
+    const releaseArguments = [];
+
     const client = {
 
         async query(sql, params = []) {
@@ -671,7 +673,7 @@ function databaseFixture(options = {}) {
                 return { rows: [] };
             }
 
-            if (/^COMMIT\b/i.test(query)) {
+        if (/^COMMIT\b/i.test(query)) {
 
                 calls.push("COMMIT");
 
@@ -683,28 +685,120 @@ function databaseFixture(options = {}) {
 
                 snapshot = null;
 
-                return { rows: [] };
+                if (options.commitAcknowledgementLost) {
+                    throw new Error(
+                        "Synthetic commit acknowledgement lost"
+                    );
+                }
+
+                return {
+                    command: "COMMIT",
+                    rows: [],
+                    rowCount: null
+                };
             }
 
             if (/^ROLLBACK\b/i.test(query)) {
 
                 calls.push("ROLLBACK");
 
-                if (snapshot) {
+                if (options.rollbackError) {
+                    throw new Error(
+                        "Synthetic rollback failure"
+                    );
+                }
 
+                if (snapshot) {
                     currentOrder = snapshot.order;
                     currentAttempt = snapshot.attempt;
                     transaction = snapshot.transaction;
+                    snapshot = null;
                 }
 
-                return { rows: [] };
+                return {
+                    command: "ROLLBACK",
+                    rows: [],
+                    rowCount: null
+                };
+            }
+
+if (
+                /^SELECT\b/i.test(query) &&
+                /FROM public\.payment_recovery_jobs\b/i.test(query)
+            ) {
+                const job = options.recoveryJob;
+
+                const initialLock =
+                    /claim_token::text/i.test(query);
+
+                calls.push(
+                    initialLock
+                        ? "RECOVERY_LOCK"
+                        : "RECOVERY_RECHECK"
+                );
+
+                assert.match(
+                    query,
+                    /payment_attempt_id\s*=\s*\$1/i
+                );
+
+                assert.match(
+                    query,
+                    /claim_token\s*=\s*\$2::uuid/i
+                );
+
+                assert.match(
+                    query,
+                    /recovery_status\s*=\s*'processing'/i
+                );
+
+                assert.match(
+                    query,
+                    /lease_expires_at\s*>\s*clock_timestamp\(\)/i
+                );
+
+                assert.match(query, /FOR UPDATE/i);
+
+                assert.equal(params.length, 2);
+
+                const valid =
+                    job &&
+                    params[0] === job.payment_attempt_id &&
+                    params[1] === job.claim_token &&
+                    job.recovery_status === "processing" &&
+                    job.leaseValid === true &&
+                    (
+                        initialLock ||
+                        options.expireBeforeCommit !== true
+                    );
+
+                const rows = valid
+                    ? [{
+                        payment_attempt_id:
+                            job.payment_attempt_id,
+
+                        claim_token:
+                            job.claim_token,
+
+                        recovery_status:
+                            job.recovery_status,
+
+                        lease_expires_at:
+                            job.lease_expires_at
+                    }]
+                    : [];
+
+                return {
+                    command: "SELECT",
+                    rows,
+                    rowCount: rows.length
+                };
             }
 
             if (
                 /^SELECT EXISTS/i.test(query) &&
                 /JOIN public\.payment_attempts/i.test(query)
             ) {
-
                 calls.push("OTHER_PAYMENT");
 
                 assert.deepEqual(
@@ -774,6 +868,26 @@ function databaseFixture(options = {}) {
                     rows: options.missingAttempt
                         ? []
                         : [{ ...currentAttempt }]
+                };
+            }
+
+                        if (
+                /^SELECT\b/i.test(query) &&
+                /FROM public\.order_fulfillments\b/i.test(query)
+            ) {
+
+                calls.push("FULFILLMENT_MARKER");
+
+                assert.deepEqual(params, [42]);
+
+                const rows = options.fulfillmentMarker
+                    ? [{ ...options.fulfillmentMarker }]
+                    : [];
+
+                return {
+                    command: "SELECT",
+                    rows,
+                    rowCount: rows.length
                 };
             }
 
@@ -884,31 +998,62 @@ function databaseFixture(options = {}) {
                 assert.equal(params[2], currentAttempt.id);
                 assert.equal(params[3], currentAttempt.state);
 
+                if (options.attemptUpdateRowCount === 0) {
+                    return {
+                        command: "UPDATE",
+                        rows: [],
+                        rowCount: 0
+                    };
+                }
+
                 currentAttempt = {
                     ...currentAttempt,
                     state: params[0],
                     last_error_code: params[1]
                 };
 
+                if (options.attemptUpdateRowCount === 2) {
+                    return {
+                        command: "UPDATE",
+                        rows: [
+                            { state: currentAttempt.state },
+                            { state: currentAttempt.state }
+                        ],
+                        rowCount: 2
+                    };
+                }
+
                 return {
+                    command: "UPDATE",
                     rows: [{
                         state: currentAttempt.state
-                    }]
+                    }],
+                    rowCount: 1
                 };
             }
 
-            throw new Error(
+throw new Error(
                 "Unexpected SQL: " + query
             );
         },
 
-        release() {
+        release(discard = false) {
 
             releases++;
 
+            releaseArguments.push(discard);
+
             calls.push("RELEASE");
+
+            if (discard && snapshot) {
+                currentOrder = snapshot.order;
+                currentAttempt = snapshot.attempt;
+                transaction = snapshot.transaction;
+                snapshot = null;
+            }
         }
-    };
+
+};
 
     const pool = {
 
@@ -946,7 +1091,8 @@ function databaseFixture(options = {}) {
             };
         },
 
-        releases: () => releases
+        releases: () => releases,
+        releaseArguments: () => [...releaseArguments]
     };
 }
 
@@ -1210,24 +1356,42 @@ test("Expired reservation preserves capture evidence", async () => {
 // 12. COMPLETED PAYMENT PROTECTION
 // ==================================================
 
-function completedFixture() {
+function completedFixture(options = {}) {
 
     return databaseFixture({
+
+        ...options,
 
         order: {
             status: "confirmed",
             payment_status: "paid",
             reservation_status: "consumed",
-            inventory_deducted: true
+            inventory_deducted: true,
+            razorpay_order_id: payment.order_id,
+            razorpay_payment_id: payment.id,
+            ...options.order
         },
 
         attempt: {
-            state: "completed"
+            state: "completed",
+            ...options.attempt
         },
 
         transaction: {
             ...stored,
-            processing_status: "completed"
+            processing_status: "completed",
+            ...options.transaction
+        },
+
+        fulfillmentMarker: {
+            id: "100",
+            order_id: 42,
+            payment_attempt_id: "1",
+            payment_transaction_id: stored.id,
+            amount_paise: "119900",
+            currency: "INR",
+            fulfilled_at: "2026-01-01T00:00:00.000Z",
+            ...options.fulfillmentMarker
         }
     });
 }
@@ -1465,7 +1629,31 @@ test("Commit failure cannot return success", async () => {
     });
 
     await assert.rejects(
-        () => f.record()
+        () => f.record(),
+        error => {
+
+            assert.equal(
+                error.name,
+                "UncertainCommitError"
+            );
+
+            assert.equal(
+                error.code,
+                "DATABASE_COMMIT_UNCERTAIN"
+            );
+
+            assert.equal(error.status, 503);
+            assert.equal(error.commitOutcome, "unknown");
+            assert.equal(error.recoveryRequired, true);
+            assert.equal(error.safeToRetryAutomatically, false);
+
+            assert.equal(
+                error.cause.message,
+                "Synthetic commit failure"
+            );
+
+            return true;
+        }
     );
 
     assert.equal(
@@ -1473,10 +1661,13 @@ test("Commit failure cannot return success", async () => {
         true
     );
 
+    assert.equal(
+        f.calls.includes("ROLLBACK"),
+        false
+    );
+
     assert.equal(f.releases(), 1);
 });
-
-
 // ==================================================
 // 15. INVALID INPUT BEFORE DATABASE ACCESS
 // ==================================================
@@ -1763,32 +1954,1237 @@ test("Missing attempt update fails closed", async () => {
     );
 });
 
-for (const state of ["completed", "closed"]) {
+// ==================================================
+// FINAL ATTEMPT STATE PROTECTION
+// ==================================================
 
-    test(`Preserve final attempt state ${state}`, async () => {
+test("Preserve completed attempt during ordinary replay", async () => {
 
-        const client = {
+    const client = {
+        async query() {
+            throw new Error("Unexpected database update");
+        }
+    };
 
-            async query() {
+    const result = await updateAttemptEvidence(
+        client,
+        {
+            ...attempt,
+            state: "completed",
+            last_error_code: null
+        },
+        false,
+        false,
+        "ALREADY_COMPLETED"
+    );
 
-                throw new Error(
-                    "Unexpected state modification"
-                );
-            }
-        };
+    assert.equal(result, "completed");
+});
+
+
+test("Preserve completed state while recording financial review", async () => {
+
+    const queries = [];
+
+    const client = {
+        async query(sql, params) {
+
+            queries.push({ sql, params });
+
+            assert.match(
+                sql,
+                /UPDATE public\.payment_attempts/i
+            );
+
+            assert.match(sql, /WHERE id = \$3/i);
+            assert.match(sql, /AND state = \$4/i);
+
+            assert.deepEqual(params, [
+                "completed",
+                "POST_FULFILLMENT_REVIEW_REQUIRED",
+                attempt.id,
+                "completed"
+            ]);
+
+            return {
+                rows: [
+                    { state: "completed" }
+                ],
+                rowCount: 1
+            };
+        }
+    };
+
+    const result = await updateAttemptEvidence(
+        client,
+        {
+            ...attempt,
+            state: "completed",
+            last_error_code: null
+        },
+        false,
+        true,
+        "PROVIDER_EVIDENCE_CONFLICT"
+    );
+
+    assert.equal(result, "completed");
+    assert.equal(queries.length, 1);
+});
+
+
+test("Preserve existing post-fulfillment review marker", async () => {
+
+    const client = {
+        async query() {
+            throw new Error("Unexpected review marker update");
+        }
+    };
+
+    const result = await updateAttemptEvidence(
+        client,
+        {
+            ...attempt,
+            state: "completed",
+            last_error_code:
+                "POST_FULFILLMENT_REVIEW_REQUIRED"
+        },
+        false,
+        true,
+        "PROVIDER_EVIDENCE_CONFLICT"
+    );
+
+    assert.equal(result, "completed");
+});
+
+
+test("Completed replay cannot clear persistent review marker", async () => {
+
+    const client = {
+        async query() {
+            throw new Error("Unexpected review marker removal");
+        }
+    };
+
+    const result = await updateAttemptEvidence(
+        client,
+        {
+            ...attempt,
+            state: "completed",
+            last_error_code:
+                "POST_FULFILLMENT_REVIEW_REQUIRED"
+        },
+        false,
+        false,
+        "ALREADY_COMPLETED"
+    );
+
+    assert.equal(result, "completed");
+});
+
+
+test("Preserve final attempt state closed", async () => {
+
+    const client = {
+        async query() {
+            throw new Error("Unexpected closed attempt update");
+        }
+    };
+
+    const result = await updateAttemptEvidence(
+        client,
+        {
+            ...attempt,
+            state: "closed"
+        },
+        true,
+        true,
+        "PROVIDER_EVIDENCE_CONFLICT"
+    );
+
+    assert.equal(result, "closed");
+});
+// ==================================================
+// RECOVERY-FENCED PAYMENT RECORDING
+// ==================================================
+
+const recoveryClaimToken =
+    "12345678-1234-4234-8234-123456789abc";
+
+function createRecoveryJob(overrides = {}) {
+
+    return {
+        payment_attempt_id: context.attemptId,
+
+        claim_token: recoveryClaimToken,
+
+        recovery_status: "processing",
+
+        lease_expires_at:
+            "2099-01-01T00:00:00.000Z",
+
+        leaseValid: true,
+
+        ...overrides
+    };
+}
+
+function createRecoveryFinancialFence(overrides = {}) {
+
+    return {
+        type: "recovery",
+
+        attemptId: context.attemptId,
+
+        claimToken: recoveryClaimToken,
+
+        ...overrides
+    };
+}
+
+function recordWithRecoveryFence(
+    fixture,
+    fence = createRecoveryFinancialFence()
+) {
+
+    return recordPaymentObservation(
+        fixture.pool,
+        context,
+        payment,
+        fence
+    );
+}
+
+function assertRecoveryCommitted(fixture) {
+
+    const calls = fixture.calls;
+
+    assert.equal(
+        calls.filter(
+            name => name === "RECOVERY_LOCK"
+        ).length,
+        1
+    );
+
+    assert.equal(
+        calls.filter(
+            name => name === "RECOVERY_RECHECK"
+        ).length,
+        1
+    );
+
+    assert.ok(
+        calls.indexOf("RECOVERY_LOCK") <
+        calls.indexOf("ORDER")
+    );
+
+    assert.ok(
+        calls.indexOf("RECOVERY_RECHECK") <
+        calls.indexOf("COMMIT")
+    );
+
+    assert.equal(
+        calls.includes("ROLLBACK"),
+        false
+    );
+
+    assert.equal(
+        calls.includes("COMMIT"),
+        true
+    );
+}
+
+
+// ==================================================
+// RC01. VALID RECOVERY CLAIM
+// ==================================================
+
+test("RC01: valid recovery claim records capture", async () => {
+
+    const f = databaseFixture({
+        order: {
+            razorpay_order_id:
+                context.providerOrderId
+        },
+
+        recoveryJob: createRecoveryJob()
+    });
+
+    const result =
+        await recordWithRecoveryFence(f);
+
+    assert.equal(result.fulfillmentCandidate, true);
+
+    assert.equal(result.reviewRequired, false);
+
+    assert.equal(
+        f.state().transaction.provider_status,
+        "captured"
+    );
+
+    assert.equal(
+        f.state().attempt.state,
+        "captured"
+    );
+
+    assertRecoveryCommitted(f);
+});
+
+
+// ==================================================
+// RC02. NULL LEGACY ORDER PROVIDER ID
+// ==================================================
+
+test("RC02: null order provider ID permits valid capture", async () => {
+
+    const f = databaseFixture({
+        order: {
+            razorpay_order_id: null
+        },
+
+        recoveryJob: createRecoveryJob()
+    });
+
+    const result =
+        await recordWithRecoveryFence(f);
+
+    assert.equal(result.fulfillmentCandidate, true);
+
+    assert.equal(result.reviewRequired, false);
+
+    assert.equal(
+        f.state().transaction.provider_status,
+        "captured"
+    );
+
+    assert.equal(
+        f.state().order.razorpay_order_id,
+        null
+    );
+
+    assertRecoveryCommitted(f);
+});
+
+
+// ==================================================
+// RC03. RELEASED RESERVATION
+// ==================================================
+
+test("RC03: released reservation preserves capture evidence", async () => {
+
+    const f = databaseFixture({
+        order: {
+            razorpay_order_id: null,
+
+            reservation_status: "released"
+        },
+
+        liveReservation: false,
+
+        recoveryJob: createRecoveryJob()
+    });
+
+    const result =
+        await recordWithRecoveryFence(f);
+
+    assert.equal(result.reviewRequired, true);
+
+    assert.equal(result.fulfillmentCandidate, false);
+
+    assert.equal(
+        result.reason,
+        "RESERVATION_NOT_FULFILLABLE"
+    );
+
+    assert.equal(
+        f.state().transaction.provider_status,
+        "captured"
+    );
+
+    assert.equal(
+        f.state().transaction.processing_status,
+        "review_required"
+    );
+
+    assert.equal(
+        f.state().attempt.state,
+        "review_required"
+    );
+
+    assert.equal(
+        f.state().order.inventory_deducted,
+        false
+    );
+
+    assertRecoveryCommitted(f);
+});
+
+
+// ==================================================
+// RC04. REVIEW-REQUIRED ATTEMPT
+// ==================================================
+
+test("RC04: review-required attempt cannot become eligible", async () => {
+
+    const f = databaseFixture({
+        order: {
+            razorpay_order_id: null
+        },
+
+        attempt: {
+            state: "review_required"
+        },
+
+        recoveryJob: createRecoveryJob()
+    });
+
+    const result =
+        await recordWithRecoveryFence(f);
+
+    assert.equal(result.reviewRequired, true);
+
+    assert.equal(result.fulfillmentCandidate, false);
+
+    assert.equal(
+        f.state().transaction.provider_status,
+        "captured"
+    );
+
+    assert.equal(
+        f.state().transaction.processing_status,
+        "review_required"
+    );
+
+    assert.equal(
+        f.state().attempt.state,
+        "review_required"
+    );
+
+    assertRecoveryCommitted(f);
+});
+
+
+// ==================================================
+// RC08. CONFLICTING PROVIDER IDENTITY
+// ==================================================
+
+test("RC08: conflicting provider identity prevents recording", async () => {
+
+    const f = databaseFixture({
+        order: {
+            razorpay_order_id:
+                "order_ConflictingRecovery001"
+        },
+
+        recoveryJob: createRecoveryJob()
+    });
+
+    const before = f.state();
+
+    await assert.rejects(
+        () => recordWithRecoveryFence(f),
+        {
+            code: "PAYMENT_IDENTITY_MISMATCH",
+            status: 409
+        }
+    );
+
+    assert.deepEqual(f.state(), before);
+
+    assert.equal(
+        f.calls.includes("INSERT_TRANSACTION"),
+        false
+    );
+
+    assert.equal(
+        f.calls.includes("UPDATE_TRANSACTION"),
+        false
+    );
+
+    assert.equal(
+        f.calls.includes("UPDATE_ATTEMPT"),
+        false
+    );
+
+    assert.equal(
+        f.calls.includes("COMMIT"),
+        false
+    );
+
+    assert.equal(
+        f.calls.includes("ROLLBACK"),
+        true
+    );
+});
+// ==================================================
+// RECOVERY CLAIM AND LEASE SAFETY
+// ==================================================
+
+function assertRecoveryRolledBack(fixture, before) {
+
+    assert.deepEqual(
+        fixture.state(),
+        before
+    );
+
+    assert.equal(
+        fixture.calls.includes("COMMIT"),
+        false
+    );
+
+    assert.equal(
+        fixture.calls.filter(
+            name => name === "ROLLBACK"
+        ).length,
+        1
+    );
+
+    assert.equal(
+        fixture.calls.filter(
+            name => name === "RELEASE"
+        ).length,
+        1
+    );
+}
+
+function assertNoRecoveryFinancialWrites(fixture) {
+
+    for (const operation of [
+        "INSERT_TRANSACTION",
+        "UPDATE_TRANSACTION",
+        "UPDATE_ATTEMPT"
+    ]) {
+        assert.equal(
+            fixture.calls.includes(operation),
+            false,
+            `Unexpected financial write: ${operation}`
+        );
+    }
+}
+
+
+// ==================================================
+// RC05. INCORRECT CLAIM TOKEN
+// ==================================================
+
+test("RC05: incorrect recovery claim token rejects recording", async () => {
+
+    const f = databaseFixture({
+        order: {
+            razorpay_order_id: null
+        },
+
+        recoveryJob: createRecoveryJob()
+    });
+
+    const before = f.state();
+
+    const fence = createRecoveryFinancialFence({
+        claimToken:
+            "87654321-4321-4321-8321-abcdef123456"
+    });
+
+    await assert.rejects(
+        () => recordWithRecoveryFence(f, fence),
+        {
+            code: "RECOVERY_CLAIM_LOST",
+            status: 409
+        }
+    );
+
+    assert.equal(
+        f.calls.includes("RECOVERY_LOCK"),
+        true
+    );
+
+    assert.equal(
+        f.calls.includes("ORDER"),
+        false
+    );
+
+    assert.equal(
+        f.calls.includes("RECOVERY_RECHECK"),
+        false
+    );
+
+    assertNoRecoveryFinancialWrites(f);
+
+    assertRecoveryRolledBack(f, before);
+});
+
+
+// ==================================================
+// RC06. EXPIRED RECOVERY LEASE
+// ==================================================
+
+test("RC06: expired recovery lease rejects recording", async () => {
+
+    const f = databaseFixture({
+        order: {
+            razorpay_order_id: null
+        },
+
+        recoveryJob: createRecoveryJob({
+            leaseValid: false,
+
+            lease_expires_at:
+                "2000-01-01T00:00:00.000Z"
+        })
+    });
+
+    const before = f.state();
+
+    await assert.rejects(
+        () => recordWithRecoveryFence(f),
+        {
+            code: "RECOVERY_CLAIM_LOST",
+            status: 409
+        }
+    );
+
+    assert.equal(
+        f.calls.includes("RECOVERY_LOCK"),
+        true
+    );
+
+    assert.equal(
+        f.calls.includes("ORDER"),
+        false
+    );
+
+    assert.equal(
+        f.calls.includes("RECOVERY_RECHECK"),
+        false
+    );
+
+    assertNoRecoveryFinancialWrites(f);
+
+    assertRecoveryRolledBack(f, before);
+});
+
+
+// ==================================================
+// RC07. LEASE EXPIRES DURING TRANSACTION
+// ==================================================
+
+test("RC07: recovery lease loss before commit rolls back evidence", async () => {
+
+    const f = databaseFixture({
+        order: {
+            razorpay_order_id: null
+        },
+
+        recoveryJob: createRecoveryJob(),
+
+        expireBeforeCommit: true
+    });
+
+    const before = f.state();
+
+    await assert.rejects(
+        () => recordWithRecoveryFence(f),
+        {
+            code: "RECOVERY_CLAIM_LOST",
+            status: 409
+        }
+    );
+
+    assert.equal(
+        f.calls.filter(
+            name => name === "RECOVERY_LOCK"
+        ).length,
+        1
+    );
+
+    assert.equal(
+        f.calls.filter(
+            name => name === "RECOVERY_RECHECK"
+        ).length,
+        1
+    );
+
+    assert.equal(
+        f.calls.includes("INSERT_TRANSACTION"),
+        true
+    );
+
+    assert.equal(
+        f.calls.includes("UPDATE_ATTEMPT"),
+        true
+    );
+
+    assert.ok(
+        f.calls.indexOf("INSERT_TRANSACTION") <
+        f.calls.indexOf("RECOVERY_RECHECK")
+    );
+
+    assert.ok(
+        f.calls.indexOf("UPDATE_ATTEMPT") <
+        f.calls.indexOf("RECOVERY_RECHECK")
+    );
+
+    assert.ok(
+        f.calls.indexOf("RECOVERY_RECHECK") <
+        f.calls.indexOf("ROLLBACK")
+    );
+
+    assertRecoveryRolledBack(f, before);
+
+    assert.equal(
+        f.state().transaction,
+        null
+    );
+
+    assert.equal(
+        f.state().attempt.state,
+        "awaiting_payment"
+    );
+
+    assert.equal(
+        f.state().order.inventory_deducted,
+        false
+    );
+});
+// ==================================================
+// F122: DURABLE POST-FULFILLMENT FINANCIAL REVIEW
+// ==================================================
+
+test(
+    "F122-01: conflicting evidence after fulfillment must remain under review",
+    async () => {
+
+        const f = completedFixture();
+
+        // 1. Record conflicting provider evidence.
+
+        const conflict = await f.record({
+            ...payment,
+            status: "authorized",
+            captured: false
+        });
+
+        assert.equal(conflict.reviewRequired, true);
+        assert.equal(conflict.fulfillmentCandidate, false);
+        assert.equal(conflict.alreadyCompleted, false);
+
+        // 2. Preserve completed financial history.
+
+        const afterConflict = f.state();
 
         assert.equal(
-            await updateAttemptEvidence(
-                client,
-                {
-                    ...attempt,
-                    state
-                },
-                false,
-                true,
-                "SYNTHETIC_REVIEW"
-            ),
-            state
+            afterConflict.transaction.processing_status,
+            "completed"
         );
-    });
+
+        assert.equal(
+            afterConflict.attempt.state,
+            "completed"
+        );
+
+        assert.equal(
+            afterConflict.order.inventory_deducted,
+            true
+        );
+
+        // 3. Receive another apparently valid observation.
+
+        const replay = await f.record({
+            ...payment
+        });
+
+        // 4. Review must not disappear automatically.
+
+        assert.equal(
+            replay.reviewRequired,
+            true,
+            "Financial review was silently cleared."
+        );
+
+        assert.equal(
+            replay.alreadyCompleted,
+            false
+        );
+
+        assert.equal(
+            replay.fulfillmentCandidate,
+            false
+        );
+
+        // 5. Preserve completed inventory history.
+
+        assert.deepEqual(
+            f.state().order,
+            afterConflict.order
+        );
+
+        assert.equal(
+            f.state().transaction.processing_status,
+            "completed"
+        );
+
+        assert.equal(
+            f.state().attempt.state,
+            "completed"
+        );
+    }
+);
+
+
+// ==================================================
+// F122: REVIEW MARKER TRANSACTION FAILURE PROTECTION
+// ==================================================
+
+const F122_RB_MARKER =
+    "POST_FULFILLMENT_REVIEW_REQUIRED";
+
+const F122_RB_CONFLICT = Object.freeze({
+    ...payment,
+    status: "authorized",
+    captured: false
+});
+
+
+// ==================================================
+// 1. SHARED ASSERTION HELPERS
+// ==================================================
+
+function assertF122RollbackState(
+    fixture,
+    before,
+    discard = false
+) {
+
+    assert.deepEqual(fixture.state(), before);
+
+    assert.equal(
+        fixture.calls.includes("UPDATE_ATTEMPT"),
+        true
+    );
+
+    assert.equal(
+        fixture.calls.includes("COMMIT"),
+        false
+    );
+
+    assert.equal(
+        fixture.calls.filter(
+            call => call === "ROLLBACK"
+        ).length,
+        1
+    );
+
+    assert.equal(fixture.releases(), 1);
+
+    assert.deepEqual(
+        fixture.releaseArguments(),
+        [discard]
+    );
 }
+
+function assertF122UncertainCommit(error, message) {
+
+    assert.equal(
+        error.name,
+        "UncertainCommitError"
+    );
+
+    assert.equal(
+        error.code,
+        "DATABASE_COMMIT_UNCERTAIN"
+    );
+
+    assert.equal(error.status, 503);
+
+    assert.equal(error.commitOutcome, "unknown");
+
+    assert.equal(error.recoveryRequired, true);
+
+    assert.equal(
+        error.safeToRetryAutomatically,
+        false
+    );
+
+    assert.equal(error.cause.message, message);
+
+    return true;
+}
+
+function assertF122CommitDiscard(fixture) {
+
+    assert.equal(
+        fixture.calls.includes("UPDATE_ATTEMPT"),
+        true
+    );
+
+    assert.equal(
+        fixture.calls.filter(
+            call => call === "COMMIT"
+        ).length,
+        1
+    );
+
+    assert.equal(
+        fixture.calls.includes("ROLLBACK"),
+        false
+    );
+
+    assert.equal(fixture.releases(), 1);
+
+    assert.deepEqual(
+        fixture.releaseArguments(),
+        [true]
+    );
+}
+
+function assertF122PersistedReview(fixture) {
+
+    const state = fixture.state();
+
+    assert.equal(
+        state.attempt.last_error_code,
+        F122_RB_MARKER
+    );
+
+    assert.equal(
+        state.attempt.state,
+        "completed"
+    );
+
+    assert.equal(
+        state.transaction.processing_status,
+        "completed"
+    );
+
+    assert.equal(
+        state.order.payment_status,
+        "paid"
+    );
+
+    assert.equal(
+        state.order.inventory_deducted,
+        true
+    );
+}
+
+
+// ==================================================
+// RB01. REVIEW MARKER UPDATE FAILURE
+// ==================================================
+
+test(
+    "F122-RB01: review marker update failure rolls back",
+    async () => {
+
+        const f = completedFixture({
+            attemptUpdateError: true
+        });
+
+        const before = f.state();
+
+        await assert.rejects(
+            () => f.record(F122_RB_CONFLICT),
+            {
+                message:
+                    "Synthetic attempt update failure"
+            }
+        );
+
+        assertF122RollbackState(f, before);
+    }
+);
+
+
+// ==================================================
+// RB02. ZERO UPDATED ROWS
+// ==================================================
+
+test(
+    "F122-RB02: zero updated rows reject review persistence",
+    async () => {
+
+        const f = completedFixture({
+            attemptUpdateRowCount: 0
+        });
+
+        const before = f.state();
+
+        await assert.rejects(
+            () => f.record(F122_RB_CONFLICT),
+            {
+                code: "PAYMENT_ATTEMPT_UPDATE_FAILED",
+                status: 500
+            }
+        );
+
+        assertF122RollbackState(f, before);
+    }
+);
+
+
+// ==================================================
+// RB03. MULTIPLE UPDATED ROWS
+// ==================================================
+
+test(
+    "F122-RB03: multiple updated rows roll back review persistence",
+    async () => {
+
+        const f = completedFixture({
+            attemptUpdateRowCount: 2
+        });
+
+        const before = f.state();
+
+        await assert.rejects(
+            () => f.record(F122_RB_CONFLICT),
+            {
+                code: "PAYMENT_ATTEMPT_UPDATE_FAILED",
+                status: 500
+            }
+        );
+
+        assertF122RollbackState(f, before);
+    }
+);
+
+
+// ==================================================
+// RB04. ROLLBACK FAILURE
+// ==================================================
+
+test(
+    "F122-RB04: failed rollback discards database connection",
+    async () => {
+
+        const f = completedFixture({
+            attemptUpdateRowCount: 2,
+            rollbackError: true
+        });
+
+        const before = f.state();
+
+        await assert.rejects(
+            () => f.record(F122_RB_CONFLICT),
+            {
+                code: "PAYMENT_ATTEMPT_UPDATE_FAILED"
+            }
+        );
+
+        assertF122RollbackState(
+            f,
+            before,
+            true
+        );
+    }
+);
+
+
+// ==================================================
+// RB05. COMMIT FAILURE BEFORE EXECUTION
+// ==================================================
+
+test(
+    "F122-RB05: failed commit reports uncertain outcome",
+    async () => {
+
+        const f = completedFixture({
+            commitError: true
+        });
+
+        const before = f.state();
+
+        await assert.rejects(
+            () => f.record(F122_RB_CONFLICT),
+            error => assertF122UncertainCommit(
+                error,
+                "Synthetic commit failure"
+            )
+        );
+
+        assertF122CommitDiscard(f);
+
+        assert.deepEqual(f.state(), before);
+    }
+);
+
+
+// ==================================================
+// RB06. LOST COMMIT ACKNOWLEDGEMENT
+// ==================================================
+
+test(
+    "F122-RB06: lost commit acknowledgement preserves committed review",
+    async () => {
+
+        const f = completedFixture({
+            commitAcknowledgementLost: true
+        });
+
+        const before = f.state();
+
+        await assert.rejects(
+            () => f.record(F122_RB_CONFLICT),
+            error => assertF122UncertainCommit(
+                error,
+                "Synthetic commit acknowledgement lost"
+            )
+        );
+
+        assertF122CommitDiscard(f);
+
+        assertF122PersistedReview(f);
+
+        assert.deepEqual(
+            f.state().order,
+            before.order
+        );
+    }
+);
+
+
+// ==================================================
+// RB07. EXPLICIT RECOVERY AFTER FAILED COMMIT
+// ==================================================
+
+test(
+    "F122-RB07: explicit recovery persists conflicting evidence",
+    async () => {
+
+        const options = {
+            commitError: true
+        };
+
+        const f = completedFixture(options);
+
+        const before = f.state();
+
+        await assert.rejects(
+            () => f.record(F122_RB_CONFLICT),
+            {
+                code: "DATABASE_COMMIT_UNCERTAIN"
+            }
+        );
+
+        assert.deepEqual(f.state(), before);
+
+        // Simulate recovery using the preserved
+        // database state and original evidence.
+        // This is not an automatic retry.
+
+        const recovered = completedFixture({
+            order: f.state().order,
+            attempt: f.state().attempt,
+            transaction: f.state().transaction
+        });
+
+        const result = await recovered.record(
+            F122_RB_CONFLICT
+        );
+
+        assert.equal(result.reviewRequired, true);
+
+        assert.equal(
+            result.fulfillmentCandidate,
+            false
+        );
+
+        assert.equal(result.alreadyCompleted, false);
+
+        assertF122PersistedReview(recovered);
+
+        assert.deepEqual(
+            recovered.state().order,
+            before.order
+        );
+
+        assert.deepEqual(
+            recovered.releaseArguments(),
+            [false]
+        );
+
+        assert.equal(
+            recovered.calls.includes("COMMIT"),
+            true
+        );
+    }
+);
+
+
+// ==================================================
+// RB08. COMMITTED REVIEW SURVIVES REPLAY
+// ==================================================
+
+test(
+    "F122-RB08: committed review survives 100 subsequent replays",
+    async () => {
+
+        const f = completedFixture();
+
+        const conflict = await f.record(
+            F122_RB_CONFLICT
+        );
+
+        assert.equal(conflict.reviewRequired, true);
+
+        assertF122PersistedReview(f);
+
+        const before = f.state();
+
+        for (let index = 0; index < 100; index++) {
+
+            const replay = await f.record(payment);
+
+            assert.equal(
+                replay.reviewRequired,
+                true
+            );
+
+            assert.equal(
+                replay.alreadyCompleted,
+                false
+            );
+
+            assert.equal(
+                replay.fulfillmentCandidate,
+                false
+            );
+
+            assertF122PersistedReview(f);
+
+            assert.deepEqual(
+                f.state(),
+                before
+            );
+        }
+
+        assert.equal(
+            f.calls.filter(
+                call => call === "UPDATE_ATTEMPT"
+            ).length,
+            1
+        );
+
+        assert.equal(
+            f.calls.filter(
+                call => call === "COMMIT"
+            ).length,
+            101
+        );
+
+        assert.equal(
+            f.calls.includes("ROLLBACK"),
+            false
+        );
+
+        assert.equal(f.releases(), 101);
+
+        assert.deepEqual(
+            f.releaseArguments(),
+            Array(101).fill(false)
+        );
+    }
+);
+
+
+// ==================================================
+// END OF F122 ROLLBACK REGRESSION
+// ==================================================
