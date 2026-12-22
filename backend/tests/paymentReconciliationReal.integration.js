@@ -1087,7 +1087,9 @@ test(
                                             fixture.attemptId,
 
                                         state:
-                                            "awaiting_payment"
+                                            "awaiting_payment",
+
+                                        requiresReview: false
                                     }
                                 );
                             }
