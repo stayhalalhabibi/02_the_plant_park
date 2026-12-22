@@ -172,7 +172,7 @@ function makeHarness({
                         activeTransactions--;
                         calls.commit++;
 
-                        return { rows: [] };
+                        return { command: "COMMIT", rows: [] };
                     }
 
 

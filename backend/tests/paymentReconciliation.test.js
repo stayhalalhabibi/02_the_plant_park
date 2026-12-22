@@ -708,7 +708,7 @@ function makeTransactionHarness({
 
                         calls.events.push("commit");
 
-                        return { rows: [] };
+                        return { command: "COMMIT", rows: [] };
                     }
 
 
@@ -1158,7 +1158,9 @@ test("RS19: skips already processed attempt", async () => {
 
         attemptId: ATTEMPT_ID,
 
-        state: "awaiting_payment"
+        state: "awaiting_payment",
+
+        requiresReview: false
     });
 
 

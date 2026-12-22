@@ -6,6 +6,7 @@ import Plants from "./pages/Plants";
 import Login from "./pages/Login";
 import Cart from "./pages/Cart";
 import Checkout from "./pages/Checkout";
+import CheckoutV2 from "./pages/CheckoutV2";
 import OrderSuccess from "./pages/OrderSuccess";
 import { getCart } from "./services/api";
 import Account from "./pages/Account";
@@ -269,7 +270,14 @@ const [searchQuery, setSearchQuery] = useState(
   path="/cart"
   element={<Cart onCartUpdate={refreshCartCount} />}
 />
-<Route path="/checkout" element={<Checkout />} />
+<Route
+    path="/checkout"
+    element={
+        import.meta.env.VITE_PAYMENT_V2_ENABLED === "true"
+            ? <CheckoutV2 />
+            : <Checkout />
+    }
+/>
 <Route path="/order-success/:id" element={<OrderSuccess />} />
 </Routes>
 
