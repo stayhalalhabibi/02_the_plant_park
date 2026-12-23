@@ -261,11 +261,11 @@ async function insertCanonicalEvent(
 
             $1, $2, $3, $4, $5,
 
-            $6, $7, $8, $9,
+            $6, $7, $8::text, $9,
 
             CASE
 
-                WHEN $8 = 'ignored'
+                WHEN $8::text = 'ignored'
 
                 THEN statement_timestamp()
 
